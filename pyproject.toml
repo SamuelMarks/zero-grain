@@ -140,8 +140,7 @@ module = [
     "parameterized.*",
     "numpy",
     "pytest",
-    "ml_ecosystem_snapshots",
-    "ml_ecosystem_snapshots.*",
+        "ml_ecosystem_snapshots.*",
 ]
 ignore_missing_imports = true
 follow_imports = "skip"

@@ -804,7 +804,7 @@ class DataLoaderTest(absl_parameterized.TestCase):
             sampler=samplers.SequentialSampler(num_records=len(data_source)),
             read_options=self.read_options,
         )
-        it = loader.__iter__()
+        it = iter(loader)
         state = it.get_state()
         self.assertLess(len(state), 1000)
 
@@ -858,7 +858,7 @@ class DataLoaderTest(absl_parameterized.TestCase):
             read_options=self.read_options,
             worker_count=worker_count,
         )
-        data_loader_iterator = data_loader.__iter__()
+        data_loader_iterator = iter(data_loader)
         for _ in range(num_start_prefetch_calls):
             data_loader_iterator.start_prefetch()
         self.assertEqual(list(data_loader_iterator), list(range(16)))

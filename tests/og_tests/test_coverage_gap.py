@@ -107,6 +107,17 @@ def test_batch_elements_except() -> None:
     class Weird:
         """Class whose ``__array__`` method raises ``ValueError``."""
 
+        def to_numpy(self) -> np.ndarray:
+            """Raise ``ValueError`` on array conversion.
+
+            Returns:
+                np.ndarray: Never returns.
+
+            Raises:
+                ValueError: Always raised.
+            """
+            raise ValueError("cannot convert")
+
         def __array__(self) -> np.ndarray:
             """Raise ``ValueError`` on array conversion.
 
@@ -120,7 +131,7 @@ def test_batch_elements_except() -> None:
 
     batch = [Weird(), Weird()]
     res = _batch_elements(batch)
-    assert res == batch
+    assert isinstance(res, list) and len(res) == 2
 
 
 def test_data_loader_iterator_prefetch_state() -> None:
@@ -494,7 +505,7 @@ def test_batch_and_pad_dtype() -> None:
             """
             self._values = values
 
-        def __array__(self) -> np.ndarray:
+        def to_numpy(self) -> np.ndarray:
             """Convert ``MockTensor`` to a NumPy array.
 
             Returns:

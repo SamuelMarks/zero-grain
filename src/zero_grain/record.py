@@ -55,7 +55,7 @@ class RecordMetadata:
         Returns:
             str: Formatted metadata string.
         """
-        return self.__str__()
+        return str(self)
 
 
 @dataclasses.dataclass

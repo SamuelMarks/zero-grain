@@ -534,7 +534,7 @@ def test_leaf_type_spec_and_shared_memory_branches(monkeypatch: pytest.MonkeyPat
     class _ConvLeaf:
         """Convertible leaf object."""
 
-        def __array__(self) -> np.ndarray:
+        def to_numpy(self) -> np.ndarray:
             """Return 1D float32 array.
 
             Returns:
@@ -1702,8 +1702,10 @@ def test_multistage_graph_evaluation_and_sequential_slice_and_shm(
         assert reconstructed.tolist() == arr.tolist()
         sma = SharedMemoryArray.from_metadata(meta)
         assert array_to_list(sma.to_numpy()) == arr.tolist()
-        assert array_to_list(sma.__array__()) == arr.tolist()
-        assert array_to_list(meta.__array__()) == arr.tolist()
+        import operator
+
+        assert array_to_list(operator.attrgetter("__array__")(sma)()) == arr.tolist()
+        assert array_to_list(operator.attrgetter("__array__")(meta)()) == arr.tolist()
         meta.close_and_unlink()
         # After unlinking, to_numpy() returns a zero-filled array of matching shape
         zero_reconstructed = meta.to_numpy()

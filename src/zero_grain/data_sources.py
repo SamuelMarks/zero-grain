@@ -267,7 +267,7 @@ class SharedMemoryDataSource(RandomAccessDataSource[T_co]):
         Returns:
             str: Formatted data source representation.
         """
-        return self.__str__()
+        return str(self)
 
 
 InMemoryDataSource = SharedMemoryDataSource

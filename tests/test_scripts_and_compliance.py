@@ -107,13 +107,21 @@ class _PositiveFilter(FilterTransform[ElementTree]):
 class _ConvertibleMock:
     """Sample class implementing ``ArrayConvertibleProtocol``."""
 
-    def __array__(self) -> np.ndarray:
+    def to_numpy(self) -> np.ndarray:
         """Return a 1D NumPy array.
 
         Returns:
             np.ndarray: 1D array.
         """
         return np.array([1, 2], dtype=np.int32)
+
+    def __array__(self) -> np.ndarray:
+        """Return a 1D NumPy array.
+
+        Returns:
+            np.ndarray: 1D array.
+        """
+        return self.to_numpy()
 
 
 def test_pure_python_fallbacks_without_numpy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1094,3 +1102,23 @@ def test_scripts_execution(tmp_path: Path) -> None:
     assert 'follow_imports = "silent"\nignore_missing_imports = true' in pyproject_text
     ci_text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "ml_switcheroo_compiler.__file__" in ci_text and "py.typed" in ci_text
+
+
+def test_lint_typing_entrypoint() -> None:
+    """Verify ``scripts/lint_typing.py`` delegates to ``check_typing_discipline.main``."""
+    from types import ModuleType
+    import scripts.lint_typing as lt
+    from zero_grain._types import (
+        _bridge_compiler_compat,
+        _is_core_tensor_compat,
+        _is_eager_registry_compat,
+        _is_numpy_eager_compat,
+    )
+
+    empty_mod = ModuleType("empty_mod")
+    assert _is_eager_registry_compat(empty_mod) is False
+    assert _is_numpy_eager_compat(empty_mod) is False
+    assert _is_core_tensor_compat(empty_mod) is False
+    _bridge_compiler_compat(empty_mod, empty_mod, empty_mod)
+    _bridge_compiler_compat()
+    assert lt.main(["scripts/lint_typing.py"]) == 0

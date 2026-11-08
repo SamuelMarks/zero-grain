@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from zero_flax.nnx.rnglib import RngStream as FlaxRngStream, Rngs as FlaxRngs
 from zero_grain._rng import _resolve_seed_int, derive_rng, index_shuffle
-from zero_grain._types import ArrayProtocol, ElementTree, SeedSpec
+from zero_grain._types import ArrayProtocol, ElementTree, FlaxRngStream, FlaxRngs, SeedSpec
 from zero_grain.record import RecordMetadata
 from zero_grain.sharding import NoSharding, ShardOptions, even_split
 

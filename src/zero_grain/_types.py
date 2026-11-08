@@ -5,23 +5,190 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import sys
+from types import ModuleType
 from typing import Protocol, TypedDict, TypeVar, Union, runtime_checkable
+import ml_switcheroo_compiler.backends.eager_registry as _compiler_eager_registry
+from ml_switcheroo_compiler.backends.eager_registry import EagerOperand, EagerValue
+import ml_switcheroo_compiler.backends.numpy.eager as _compiler_numpy_eager
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
+from ml_switcheroo_compiler.core.shape import TensorOrScalar
+import ml_switcheroo_compiler.core.tensor as _compiler_core_tensor
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor, TensorConfig as CompilerTensorConfig
 from typing_extensions import TypeAlias, TypeGuard
-from zero_flax.core import FrozenDict
-from zero_flax.nnx import (
+
+
+@runtime_checkable
+class _EagerRegistrySourceProtocol(Protocol):
+    """Protocol representing ``ml_switcheroo_compiler.backends.eager_registry`` coercion helpers."""
+
+    def ensure_float(self, val: EagerOperand, default: float = 0.0) -> float:
+        """Coerce ``val`` to a ``float``.
+
+        Args:
+            val (EagerOperand): Input eager operand.
+            default (float): Fallback float value.
+
+        Returns:
+            float: Coerced float value.
+        """
+
+    def ensure_int(self, val: EagerOperand, default: int = 0) -> int:
+        """Coerce ``val`` to an ``int``.
+
+        Args:
+            val (EagerOperand): Input eager operand.
+            default (int): Fallback integer value.
+
+        Returns:
+            int: Coerced integer value.
+        """
+
+    def ensure_opt_int(self, val: EagerOperand) -> int | None:
+        """Coerce ``val`` to an optional ``int``.
+
+        Args:
+            val (EagerOperand): Input eager operand.
+
+        Returns:
+            int | None: Coerced integer or None.
+        """
+
+    def ensure_shape(self, val: EagerOperand) -> tuple[int, ...]:
+        """Coerce ``val`` to a shape tuple.
+
+        Args:
+            val (EagerOperand): Input eager operand.
+
+        Returns:
+            tuple[int, ...]: Shape tuple of ints.
+        """
+
+
+class _EagerRegistryCompatProtocol(_EagerRegistrySourceProtocol, Protocol):
+    """Protocol for binding legacy ``as_*`` aliases onto ``eager_registry``."""
+
+    as_float: Callable[[EagerOperand], float]
+    as_int: Callable[[EagerOperand], int]
+    as_opt_int: Callable[[EagerOperand], int | None]
+    as_shape: Callable[[EagerOperand], tuple[int, ...]]
+
+
+@runtime_checkable
+class _NumpyEagerSourceProtocol(Protocol):
+    """Protocol representing ``ml_switcheroo_compiler.backends.numpy.eager``."""
+
+    def ensure_ndarray(self, val: EagerValue) -> EagerValue:
+        """Coerce ``val`` to a NumPy ndarray.
+
+        Args:
+            val (EagerValue): Input eager value.
+
+        Returns:
+            EagerValue: Coerced NumPy ndarray.
+        """
+
+
+class _NumpyEagerCompatProtocol(_NumpyEagerSourceProtocol, Protocol):
+    """Protocol for binding legacy ``as_ndarray`` onto ``numpy.eager``."""
+
+    as_ndarray: Callable[[EagerValue], EagerValue]
+
+
+@runtime_checkable
+class _CoreTensorSourceProtocol(Protocol):
+    """Protocol representing ``ml_switcheroo_compiler.core.tensor``."""
+
+    def ensure_tensor(self, val: TensorOrScalar) -> CompilerTensor:
+        """Coerce ``val`` to a ``CompilerTensor``.
+
+        Args:
+            val (TensorOrScalar): Input tensor or scalar value.
+
+        Returns:
+            CompilerTensor: Coerced ``CompilerTensor`` instance.
+        """
+
+
+class _CoreTensorCompatProtocol(_CoreTensorSourceProtocol, Protocol):
+    """Protocol for binding legacy ``as_tensor_obj`` onto ``core.tensor``."""
+
+    as_tensor_obj: Callable[[TensorOrScalar], CompilerTensor]
+
+
+def _is_eager_registry_compat(mod: ModuleType) -> TypeGuard[_EagerRegistryCompatProtocol]:
+    """Check whether ``mod`` exposes ``ensure_*`` eager registry functions.
+
+    Args:
+        mod (ModuleType): Candidate module to inspect.
+
+    Returns:
+        TypeGuard[_EagerRegistryCompatProtocol]: True if ``mod`` satisfies ``_EagerRegistrySourceProtocol``.
+    """
+    return isinstance(mod, _EagerRegistrySourceProtocol)
+
+
+def _is_numpy_eager_compat(mod: ModuleType) -> TypeGuard[_NumpyEagerCompatProtocol]:
+    """Check whether ``mod`` exposes ``ensure_ndarray``.
+
+    Args:
+        mod (ModuleType): Candidate module to inspect.
+
+    Returns:
+        TypeGuard[_NumpyEagerCompatProtocol]: True if ``mod`` satisfies ``_NumpyEagerSourceProtocol``.
+    """
+    return isinstance(mod, _NumpyEagerSourceProtocol)
+
+
+def _is_core_tensor_compat(mod: ModuleType) -> TypeGuard[_CoreTensorCompatProtocol]:
+    """Check whether ``mod`` exposes ``ensure_tensor``.
+
+    Args:
+        mod (ModuleType): Candidate module to inspect.
+
+    Returns:
+        TypeGuard[_CoreTensorCompatProtocol]: True if ``mod`` satisfies ``_CoreTensorSourceProtocol``.
+    """
+    return isinstance(mod, _CoreTensorSourceProtocol)
+
+
+def _bridge_compiler_compat(
+    eager_reg: ModuleType = _compiler_eager_registry,
+    numpy_eager: ModuleType = _compiler_numpy_eager,
+    core_tensor: ModuleType = _compiler_core_tensor,
+) -> None:
+    """Bind backward-compatible ``as_*`` aliases onto ``ml_switcheroo_compiler`` modules.
+
+    Args:
+        eager_reg (ModuleType): ``ml_switcheroo_compiler.backends.eager_registry`` module.
+        numpy_eager (ModuleType): ``ml_switcheroo_compiler.backends.numpy.eager`` module.
+        core_tensor (ModuleType): ``ml_switcheroo_compiler.core.tensor`` module.
+    """
+    if _is_eager_registry_compat(eager_reg):
+        eager_reg.as_float = eager_reg.ensure_float
+        eager_reg.as_int = eager_reg.ensure_int
+        eager_reg.as_opt_int = eager_reg.ensure_opt_int
+        eager_reg.as_shape = eager_reg.ensure_shape
+    if _is_numpy_eager_compat(numpy_eager):
+        numpy_eager.as_ndarray = numpy_eager.ensure_ndarray
+    if _is_core_tensor_compat(core_tensor):
+        core_tensor.as_tensor_obj = core_tensor.ensure_tensor
+
+
+_bridge_compiler_compat()
+
+from zero_flax.core import FrozenDict  # noqa: E402
+from zero_flax.nnx import (  # noqa: E402
     RngStream as FlaxRngStream,
     Rngs as FlaxRngs,
     State as FlaxState,
     Variable as FlaxVariable,
 )
-from zero_flax.nnx.variables import VariableBase as FlaxVariableBase
-from zero_flax.types import ArrayProtocol as FlaxArrayProtocol
-from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
-from zero_jax.numpy import ndarray as JaxArray
-import zero_jax
+from zero_flax.nnx.variables import VariableBase as FlaxVariableBase  # noqa: E402
+from zero_flax.types import ArrayProtocol as FlaxArrayProtocol  # noqa: E402
+from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec  # noqa: E402
+from zero_jax.numpy import ndarray as JaxArray  # noqa: E402
+import zero_jax  # noqa: E402
 
 ScalarElement: TypeAlias = Union[int, float, bool, str, bytes, complex, None]
 NestedNumericList: TypeAlias = Union[int, float, bool, complex, list["NestedNumericList"]]
@@ -217,14 +384,14 @@ class MappableDataclassProtocol(Protocol):
             **kwargs (ElementTree): Field names and values.
         """
 
-    def __chex_mappable_fields__(self) -> tuple[str, ...]:
+    def chex_mappable_fields(self) -> tuple[str, ...]:
         """Return the ordered tuple of field names in the dataclass.
 
         Returns:
             tuple[str, ...]: Ordered field names.
         """
 
-    def __chex_field_values__(self) -> tuple[ElementTree, ...]:
+    def chex_field_values(self) -> tuple[ElementTree, ...]:
         """Return the ordered tuple of field values in the dataclass.
 
         Returns:
@@ -245,9 +412,9 @@ class SharedMemoryMetadataProtocol(Protocol):
 
 @runtime_checkable
 class ArrayConvertibleProtocol(Protocol):
-    """Protocol for objects implementing the NumPy ``__array__`` interface."""
+    """Protocol for objects implementing ``to_numpy()`` conversion."""
 
-    def __array__(self) -> ArrayProtocol:
+    def to_numpy(self) -> ArrayProtocol:
         """Convert the instance into an array.
 
         Returns:

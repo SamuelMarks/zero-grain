@@ -307,9 +307,9 @@ def _leaf_fits_capacity(elem_leaf: ElementTree, used_leaf: ElementTree, cap_leaf
         return all(
             _leaf_fits_capacity(e_v, u_v, c_v)
             for e_v, u_v, c_v in zip(
-                elem_leaf.__chex_field_values__(),
-                used_leaf.__chex_field_values__(),
-                cap_leaf.__chex_field_values__(),
+                elem_leaf.chex_field_values(),
+                used_leaf.chex_field_values(),
+                cap_leaf.chex_field_values(),
             )
         )
     if isinstance(cap_leaf, Mapping) and isinstance(elem_leaf, Mapping) and isinstance(used_leaf, Mapping):
@@ -335,8 +335,8 @@ def _zero_used_tree(length_struct: ElementTree) -> ElementTree:
         ElementTree: Zero-initialized length structure.
     """
     if is_mappable_dataclass_instance(length_struct):
-        field_names = length_struct.__chex_mappable_fields__()
-        zero_vals = tuple(_zero_used_tree(v) for v in length_struct.__chex_field_values__())
+        field_names = length_struct.chex_mappable_fields()
+        zero_vals = tuple(_zero_used_tree(v) for v in length_struct.chex_field_values())
         return _reconstruct_mappable_dataclass(length_struct, field_names, zero_vals)
     if isinstance(length_struct, Mapping):
         return {k: _zero_used_tree(v) for k, v in length_struct.items()}
@@ -364,17 +364,17 @@ def _add_used_tree(
         ElementTree: Updated accumulated lengths.
     """
     if is_mappable_dataclass_instance(used_tree) and is_mappable_dataclass_instance(elem_tree):
-        field_names = used_tree.__chex_mappable_fields__()
+        field_names = used_tree.chex_mappable_fields()
         cap_vals = (
-            cap_tree.__chex_field_values__()
+            cap_tree.chex_field_values()
             if is_mappable_dataclass_instance(cap_tree)
             else tuple(None for _ in field_names)
         )
         added_vals = tuple(
             _add_used_tree(u_v, e_v, c_v)
             for u_v, e_v, c_v in zip(
-                used_tree.__chex_field_values__(),
-                elem_tree.__chex_field_values__(),
+                used_tree.chex_field_values(),
+                elem_tree.chex_field_values(),
                 cap_vals,
             )
         )
@@ -431,16 +431,14 @@ def _pack_leaf_sequences(
         ElementTree: Packed and padded sequence, array, or PyTree.
     """
     if is_mappable_dataclass_instance(capacity):
-        field_names = capacity.__chex_mappable_fields__()
-        cap_vals = capacity.__chex_field_values__()
+        field_names = capacity.chex_mappable_fields()
+        cap_vals = capacity.chex_field_values()
         pad_vals = (
-            pad_val.__chex_field_values__()
-            if is_mappable_dataclass_instance(pad_val)
-            else tuple(0 for _ in field_names)
+            pad_val.chex_field_values() if is_mappable_dataclass_instance(pad_val) else tuple(0 for _ in field_names)
         )
         packed_fields = tuple(
             _pack_leaf_sequences(
-                [item.__chex_field_values__()[idx] for item in leaves if is_mappable_dataclass_instance(item)],
+                [item.chex_field_values()[idx] for item in leaves if is_mappable_dataclass_instance(item)],
                 cap_vals[idx],
                 pad_vals[idx],
             )

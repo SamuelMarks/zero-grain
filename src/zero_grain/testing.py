@@ -80,10 +80,7 @@ def _to_chex_pytree(tree: ElementTree) -> ChexPyTree:
         ChexPyTree: PyTree whose leaves are ``zero_jax.numpy.ndarray`` instances.
     """
     if is_mappable_dataclass_instance(tree):
-        return {
-            name: _to_chex_pytree(val)
-            for name, val in zip(tree.__chex_mappable_fields__(), tree.__chex_field_values__())
-        }
+        return {name: _to_chex_pytree(val) for name, val in zip(tree.chex_mappable_fields(), tree.chex_field_values())}
     if isinstance(tree, Mapping):
         return {str(k): _to_chex_pytree(v) for k, v in tree.items()}
     if isinstance(tree, tuple):
@@ -165,7 +162,9 @@ def _open_stateful_iterator(
     Returns:
         DataLoaderIterator[T_co] | DatasetIterator[T_co]: Fresh stateful iterator.
     """
-    return ds.__iter__()
+    it = iter(ds)
+    assert isinstance(it, (DataLoaderIterator, DatasetIterator))
+    return it
 
 
 def assert_equal_output_after_checkpoint(

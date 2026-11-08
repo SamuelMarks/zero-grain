@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from zero_flax.core import FrozenEntry
-from zero_flax.nnx.state import StateEntry
-import zero_jax
 from zero_grain._types import (
     _ZERO_JAX_NUMPY_ADAPTER,
     ArrayConvertibleProtocol,
@@ -32,6 +29,9 @@ from zero_grain._types import (
     is_namedtuple_instance,
     is_ndarray_instance,
 )
+from zero_flax.core import FrozenEntry
+from zero_flax.nnx.state import StateEntry
+import zero_jax
 
 
 def _build_flax_state(d: Mapping[str, ElementTree]) -> ElementTree:
@@ -97,7 +97,7 @@ def _assert_same_structure(batch: Sequence[ElementTree]) -> None:
         TypeError: If any element in ``batch`` has a mismatched PyTree structure.
     """
     mappable_items: list[dict[str, int]] = [
-        {name: 0 for name in x.__chex_mappable_fields__()} for x in batch if is_mappable_dataclass_instance(x)
+        {name: 0 for name in x.chex_mappable_fields()} for x in batch if is_mappable_dataclass_instance(x)
     ]
     if len(mappable_items) > 1:
         import zero_optax as _zero_optax  # noqa: F401
@@ -166,7 +166,10 @@ def _convert_leaf_batch(
     np_mod = get_numpy_module()
     if np_mod is not None:
         try:
-            return np_mod.array(batch)
+            converted_batch = [
+                item.to_numpy() if isinstance(item, ArrayConvertibleProtocol) else item for item in batch
+            ]
+            return np_mod.array(converted_batch)
         except (ValueError, TypeError):
             return list(batch)
     return list(batch)
@@ -217,7 +220,7 @@ def _batch_elements(
         return first.replace(value=_ZERO_JAX_NUMPY_ADAPTER.asarray(batched_var_val))
 
     if is_mappable_dataclass_instance(first):
-        field_names = first.__chex_mappable_fields__()
+        field_names = first.chex_mappable_fields()
         first_cls = type(first)
         mismatched_dc_pos: list[int] = []
         mismatched_dc_vals: list[ElementTree] = []
@@ -225,7 +228,7 @@ def _batch_elements(
             if (
                 not is_mappable_dataclass_instance(item)
                 or type(item) is not first_cls
-                or item.__chex_mappable_fields__() != field_names
+                or item.chex_mappable_fields() != field_names
             ):
                 mismatched_dc_pos.append(idx)
                 mismatched_dc_vals.append(item)
@@ -239,7 +242,7 @@ def _batch_elements(
         batched_dc_values: list[ElementTree] = []
         for field_idx, _ in enumerate(field_names):
             col_vals: list[ElementTree] = [
-                item.__chex_field_values__()[field_idx] for item in batch if is_mappable_dataclass_instance(item)
+                item.chex_field_values()[field_idx] for item in batch if is_mappable_dataclass_instance(item)
             ]
             batched_dc_values.append(_batch_elements(col_vals, as_jax_array=as_jax_array))
         return _reconstruct_mappable_dataclass(first, field_names, tuple(batched_dc_values))
@@ -353,8 +356,8 @@ def _zero_like_element(element: ElementTree, pad_value: ScalarElement = 0) -> El
             return element.replace(value=zero_inner)
         return element.replace(value=_ZERO_JAX_NUMPY_ADAPTER.asarray(zero_inner))
     if is_mappable_dataclass_instance(element):
-        field_names = element.__chex_mappable_fields__()
-        zero_vals = tuple(_zero_like_element(v, pad_value) for v in element.__chex_field_values__())
+        field_names = element.chex_mappable_fields()
+        zero_vals = tuple(_zero_like_element(v, pad_value) for v in element.chex_field_values())
         return _reconstruct_mappable_dataclass(element, field_names, zero_vals)
     if isinstance(element, Mapping):
         zero_dict = {k: _zero_like_element(v, pad_value) for k, v in element.items()}
@@ -394,7 +397,7 @@ def _zero_like_element(element: ElementTree, pad_value: ScalarElement = 0) -> El
         if is_ndarray_instance(element):
             return np_mod.zeros_like(element)
         if isinstance(element, ArrayConvertibleProtocol):
-            arr = element.__array__()
+            arr = element.to_numpy()
             return np_mod.zeros_like(arr)
     if isinstance(element, bool):
         return False
@@ -504,7 +507,7 @@ def _leaf_type_spec(leaf: ElementTree) -> str:
     if isinstance(leaf, SharedMemoryMetadataProtocol):
         return f"SharedMemoryArrayMetadata{list(leaf.shape)}"
     if isinstance(leaf, ArrayConvertibleProtocol):
-        arr = leaf.__array__()
+        arr = leaf.to_numpy()
         return f"{dtype_name(arr.dtype)}{list(arr.shape)}"
     if leaf is None:
         return "NoneType"
@@ -544,8 +547,8 @@ def _map_tree(
             return tree.replace(value=mapped_inner)
         return tree.replace(value=_ZERO_JAX_NUMPY_ADAPTER.asarray(mapped_inner))
     if is_mappable_dataclass_instance(tree):
-        field_names = tree.__chex_mappable_fields__()
-        mapped_vals = tuple(_map_tree(fn, v) for v in tree.__chex_field_values__())
+        field_names = tree.chex_mappable_fields()
+        mapped_vals = tuple(_map_tree(fn, v) for v in tree.chex_field_values())
         return _reconstruct_mappable_dataclass(tree, field_names, mapped_vals)
     if isinstance(tree, Mapping):
         mapped_dict = {k: _map_tree(fn, v) for k, v in tree.items()}

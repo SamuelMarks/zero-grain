@@ -7,10 +7,11 @@ import dataclasses
 import functools
 import math
 import random
-from zero_flax.nnx.rnglib import RngStream as FlaxRngStream, Rngs as FlaxRngs
 from zero_grain._types import (
     _ZERO_JAX_NUMPY_ADAPTER,
     ArrayProtocol,
+    FlaxRngStream,
+    FlaxRngs,
     JaxArray,
     JaxArrayLikeSpec,
     NestedNumericList,
