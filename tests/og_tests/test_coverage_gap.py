@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from typing import NamedTuple
 from unittest import mock
+
 import numpy as np
 import pytest
+
 from zero_grain._types import ElementTree
 from zero_grain.options import DatasetOptions
 from zero_grain.python import (
@@ -17,8 +19,8 @@ from zero_grain.python import (
     DatasetSelectionMap,
     FilterOperation,
     FlatMapOperation,
-    InMemoryDataSource,
     IndexSampler,
+    InMemoryDataSource,
     IterDataset,
     MapOperation,
     MapWithIndexOperation,
@@ -46,7 +48,12 @@ from zero_grain.python import (
 
 
 class _PointTuple(NamedTuple):
-    """Typed NamedTuple used in ``test_batch_elements_tuple_with_fields``."""
+    """Typed NamedTuple used in ``test_batch_elements_tuple_with_fields``.
+
+    Attributes:
+        x (int | np.ndarray): X coordinate or batched array.
+        y (int | np.ndarray): Y coordinate or batched array.
+    """
 
     x: int | np.ndarray
     y: int | np.ndarray
@@ -190,6 +197,7 @@ def test_datasources_misc() -> None:
 def test_sharding_misc() -> None:
     """Verify ``ShardByJaxProcess`` properties and sharded interval splitting."""
     import zero_chex as chex
+
     from zero_grain.sharding import even_split
 
     shard = ShardByJaxProcess(drop_remainder=True)

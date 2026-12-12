@@ -3,14 +3,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from pathlib import Path
 import re
 import sys
+from collections.abc import Sequence
+from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path[:0] = [str(Path.cwd())]
 
-from scripts import calc_compliance, check_docstrings
+from scripts import calc_compliance, check_docstrings  # noqa: E402
 
 
 def get_color(pct: float) -> str:

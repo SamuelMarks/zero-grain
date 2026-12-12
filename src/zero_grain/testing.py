@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Union
-from typing_extensions import TypeAlias
+from typing import TypeAlias, Union
+
+import zero_chex
+
 from zero_grain._tree import spec_like
 from zero_grain._types import (
     _ZERO_JAX_NUMPY_ADAPTER,
@@ -56,17 +58,19 @@ def _normalize_leaf_for_chex(leaf: ElementTree) -> JaxArray:
         JaxArray: ``zero_jax.numpy.ndarray`` encoding the leaf's shape, dtype, and value.
     """
     if isinstance(leaf, JaxArray):
+        if 0 in leaf.shape:
+            encoded_jax = f"{leaf.dtype}:{leaf.shape}".encode()
+            return _ZERO_JAX_NUMPY_ADAPTER.asarray([int(b) for b in encoded_jax], dtype="uint8")
         return leaf
     if is_ndarray_instance(leaf):
         dt = dtype_name(leaf.dtype)
-        if dt in _NUMERIC_DTYPES:
-            arr = _ZERO_JAX_NUMPY_ADAPTER.asarray(array_to_list(leaf), dtype=dt)
-            return arr.reshape(leaf.shape) if arr.shape != leaf.shape else arr
-        encoded = f"{dt}:{leaf.shape}:{array_to_list(leaf)!r}".encode("utf-8")
+        if dt in _NUMERIC_DTYPES and 0 not in leaf.shape:
+            return _ZERO_JAX_NUMPY_ADAPTER.asarray(array_to_list(leaf), dtype=dt)
+        encoded = f"{dt}:{leaf.shape}:{array_to_list(leaf)!r}".encode()
         return _ZERO_JAX_NUMPY_ADAPTER.asarray([int(b) for b in encoded], dtype="uint8")
     if isinstance(leaf, (bool, int, float)):
         return _ZERO_JAX_NUMPY_ADAPTER.asarray(leaf)
-    encoded_str = f"{type(leaf)}:{leaf!r}".encode("utf-8")
+    encoded_str = f"{type(leaf)}:{leaf!r}".encode()
     return _ZERO_JAX_NUMPY_ADAPTER.asarray([int(b) for b in encoded_str], dtype="uint8")
 
 
@@ -80,7 +84,10 @@ def _to_chex_pytree(tree: ElementTree) -> ChexPyTree:
         ChexPyTree: PyTree whose leaves are ``zero_jax.numpy.ndarray`` instances.
     """
     if is_mappable_dataclass_instance(tree):
-        return {name: _to_chex_pytree(val) for name, val in zip(tree.chex_mappable_fields(), tree.chex_field_values())}
+        return {
+            name: _to_chex_pytree(val)
+            for name, val in zip(tree.chex_mappable_fields(), tree.chex_field_values(), strict=False)
+        }
     if isinstance(tree, Mapping):
         return {str(k): _to_chex_pytree(v) for k, v in tree.items()}
     if isinstance(tree, tuple):
@@ -96,13 +103,7 @@ def _assert_trees_equal_with_chex(left: ElementTree, right: ElementTree) -> None
     Args:
         left (ElementTree): First PyTree to compare.
         right (ElementTree): Second PyTree to compare.
-
-    Raises:
-        AssertionError: If structures, shapes, dtypes, or values differ.
     """
-    import zero_optax as _zero_optax  # noqa: F401
-    import zero_chex
-
     norm_left = _to_chex_pytree(left)
     norm_right = _to_chex_pytree(right)
     zero_chex.assert_trees_all_equal_shapes_and_dtypes(norm_left, norm_right)
@@ -162,9 +163,9 @@ def _open_stateful_iterator(
     Returns:
         DataLoaderIterator[T_co] | DatasetIterator[T_co]: Fresh stateful iterator.
     """
-    it = iter(ds)
-    assert isinstance(it, (DataLoaderIterator, DatasetIterator))
-    return it
+    if isinstance(ds, DataLoader):
+        return iter(ds)
+    return DatasetIterator(ds)
 
 
 def assert_equal_output_after_checkpoint(

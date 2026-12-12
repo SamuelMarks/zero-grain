@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.resources
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
-import shutil
+
 import pytest
-import zero_grain
+
 from zero_grain.shared_memory_array import _cleanup_all_active_segments
 
 
@@ -17,7 +19,7 @@ def zero_grain_test_env() -> Iterator[None]:
     Yields:
         None: Execution control to the running test.
     """
-    pkg_root = Path(zero_grain.__file__).resolve().parent
+    pkg_root = Path(str(importlib.resources.files("zero_grain"))).resolve()
     try:
         yield
     finally:

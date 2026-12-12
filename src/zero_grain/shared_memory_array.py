@@ -6,8 +6,14 @@ import atexit
 import dataclasses
 import itertools
 import math
+import struct
 from multiprocessing import shared_memory
+
+from ml_switcheroo_ir import Ok
+
+from zero_grain._identifiers import ShmSegmentName, parse_shm_segment_name
 from zero_grain._types import (
+    _ZERO_JAX_NUMPY_ADAPTER,
     ArrayProtocol,
     BytesExportArrayProtocol,
     DTypeProtocol,
@@ -18,13 +24,13 @@ from zero_grain._types import (
 )
 
 _SHM_ID_GEN = itertools.count(1)
-_ACTIVE_SEGMENTS: dict[str, shared_memory.SharedMemory] = {}
+_ACTIVE_SEGMENTS: dict[ShmSegmentName, shared_memory.SharedMemory] = {}
 
 
 def _cleanup_all_active_segments() -> None:
     """Close and unlink all remaining active shared memory segments."""
-    for name in list(_ACTIVE_SEGMENTS.keys()):
-        _release_shared_memory_segment(name)
+    for seg_name in list(_ACTIVE_SEGMENTS.keys()):
+        _release_shared_memory_segment(str(seg_name))
 
 
 atexit.register(_cleanup_all_active_segments)
@@ -69,8 +75,10 @@ def _allocate_shared_memory_segment(num_bytes: int) -> tuple[str, shared_memory.
         shm = shared_memory.SharedMemory(create=True, size=size)
     except OSError:
         return fallback_name, None
-    _ACTIVE_SEGMENTS[shm.name] = shm
-    return shm.name, shm
+    parsed = parse_shm_segment_name(shm.name)
+    seg_key = parsed.value if isinstance(parsed, Ok) else ShmSegmentName(fallback_name)
+    _ACTIVE_SEGMENTS[seg_key] = shm
+    return str(seg_key), shm
 
 
 def _release_shared_memory_segment(name: str) -> None:
@@ -79,7 +87,10 @@ def _release_shared_memory_segment(name: str) -> None:
     Args:
         name (str): Shared memory segment name.
     """
-    shm = _ACTIVE_SEGMENTS.pop(name, None)
+    parsed = parse_shm_segment_name(name)
+    if not isinstance(parsed, Ok):
+        return
+    shm = _ACTIVE_SEGMENTS.pop(parsed.value, None)
     if shm is not None:
         shm.close()
         shm.unlink()
@@ -111,7 +122,10 @@ class SharedMemoryArrayMetadata:
         Returns:
             bytes: Raw bytes from the shared memory buffer, or ``b""`` if inactive.
         """
-        shm = _ACTIVE_SEGMENTS.get(self.name)
+        parsed = parse_shm_segment_name(self.name)
+        if not isinstance(parsed, Ok):
+            return b""
+        shm = _ACTIVE_SEGMENTS.get(parsed.value)
         if shm is None or shm.buf is None:
             return b""
         num_elements = math.prod(self.shape) if self.shape else 1
@@ -124,8 +138,6 @@ class SharedMemoryArrayMetadata:
         Returns:
             ArrayProtocol: Reconstructed array matching ``shape`` and ``dtype``.
         """
-        import struct
-
         dt_str = dtype_name(self.dtype)
         num_elements = math.prod(self.shape) if self.shape else 1
         raw = self.get_bytes()
@@ -167,8 +179,6 @@ class SharedMemoryArrayMetadata:
         np_mod = get_numpy_module()
         if np_mod is not None:
             return np_mod.asarray(nested, dtype=self.dtype)
-        from zero_grain._types import _ZERO_JAX_NUMPY_ADAPTER
-
         return _ZERO_JAX_NUMPY_ADAPTER.asarray(nested, dtype=self.dtype)
 
     def __array__(self) -> ArrayProtocol:

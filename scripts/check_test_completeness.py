@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import ast
+import sys
 from collections.abc import Sequence
 from pathlib import Path
-import sys
 
 
 def _get_explicit_all(filepath: Path) -> set[str]:

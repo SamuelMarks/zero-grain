@@ -63,10 +63,9 @@ jobs:
         python -m pip install --upgrade pip
         pip install -r requirements.txt
         pip install -r requirements-test.txt
-        pip install "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.4/ml_switcheroo_ir-0.0.4-py3-none-any.whl"
-        pip install "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.1/ml_switcheroo_compiler-0.0.1-py3-none-any.whl"
-        pip install "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.5/ml_ecosystem_snapshots-0.0.5-py3-none-any.whl"
-        python -c "import pathlib, ml_switcheroo_compiler; (pathlib.Path(ml_switcheroo_compiler.__file__).parent / 'py.typed').touch()"
+        pip install "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl"
+        pip install "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl"
+        pip install "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
         pip install --no-deps -e ../zero-jax
         pip install --no-deps -e ../zero-chex
         pip install --no-deps -e ../zero-flax
@@ -76,32 +75,33 @@ jobs:
 
     - name: Lint with Ruff
       run: |
-        ruff format --check .
-        ruff check .
+        ruff format --check src scripts tests
+        ruff check src scripts tests
 
-    - name: Check Zero Runtime Dependencies (src/)
+    - name: Check Runtime Dependencies (src/)
       run: |
         python3 scripts/check_deps.py src
 
     - name: Check Docstring Coverage (100%)
       run: |
-        interrogate -vv -f 100 src scripts tests
+        interrogate -c pyproject.toml -vv -f 100 src scripts tests
         python3 scripts/check_docstrings.py src scripts tests
 
     - name: Check Typing Discipline & Mypy Strict
       run: |
         python3 scripts/check_typing_discipline.py src scripts tests
-        mypy src scripts tests
+        mypy --strict src scripts tests
 
     - name: Check API Snapshot & Test Completeness
       run: |
         python3 scripts/calc_compliance.py
-        python3 scripts/check_compliance.py --strict-v005
+        python3 scripts/check_compliance.py --strict-v009
         python3 scripts/check_test_completeness.py
 
-    - name: Test with Pytest (100% Line & Branch Coverage)
+    - name: Test with Pytest (100% Function, Line & Branch Coverage)
       run: |
-        pytest --cov=src --cov=scripts --cov-branch --cov-report=term-missing --cov-fail-under=100
+        pytest --cov=src --cov=scripts --cov-branch --cov-report=term-missing --cov-report=json --cov-fail-under=100
+        python3 scripts/check_function_coverage.py
 
     - name: Verify Badges are Updated
       run: |

@@ -3,17 +3,67 @@
 from __future__ import annotations
 
 import dataclasses
+
+import zero_chex
+import zero_jax
+from ml_switcheroo_ir import (
+    NonEmpty,
+    NonNegativeInt,
+    PositiveInt,
+    Valid,
+    Validation,
+    invalid_one,
+    is_non_bool_int,
+)
+from zero_chex.mocks import get_num_devices_available
+from zero_jax.sharding import Sharding as JaxSharding
+from zero_orbax.core import GlobalArraySharding
+
+from zero_grain._errors import GrainDomainError, ShardingBoundsFault
+from zero_grain._exceptions import raise_compiler_boundary, raise_grain_validation_boundary
 from zero_grain._tree import map_tree
 from zero_grain._types import (
     _ZERO_JAX_NUMPY_ADAPTER,
+    JAX_COMPILER_TENSOR_ISO,
     CompilerTensor,
     ElementTree,
     JaxArray,
     is_ndarray_instance,
 )
-import zero_jax
-from zero_jax.sharding import Sharding as JaxSharding
-from zero_orbax.core import GlobalArraySharding
+
+
+def validate_shard_options_pure(
+    shard_index: int,
+    shard_count: int,
+) -> Validation[NonEmpty[GrainDomainError], tuple[NonNegativeInt, PositiveInt]]:
+    """Validate ``shard_index`` and ``shard_count`` invariants into ``Validation``.
+
+    Args:
+        shard_index (int): Zero-based index of the current shard.
+        shard_count (int): Total number of shards.
+
+    Returns:
+        Validation[NonEmpty[GrainDomainError], tuple[NonNegativeInt, PositiveInt]]:
+            ``Valid((NonNegativeInt, PositiveInt))`` or ``Invalid(NonEmpty(ShardingBoundsFault))``.
+    """
+    if (
+        not is_non_bool_int(shard_index)
+        or not is_non_bool_int(shard_count)
+        or shard_index < 0
+        or shard_count <= 0
+        or shard_index >= shard_count
+    ):
+        return invalid_one(
+            ShardingBoundsFault(
+                shard_index=int(shard_index),
+                shard_count=int(shard_count),
+                reason=(
+                    f"Invalid shard_index={shard_index} or shard_count={shard_count}. "
+                    "Require 0 <= shard_index < shard_count."
+                ),
+            )
+        )
+    return Valid((NonNegativeInt(shard_index), PositiveInt(shard_count)))
 
 
 @dataclasses.dataclass
@@ -31,16 +81,8 @@ class ShardOptions:
     drop_remainder: bool = False
 
     def __post_init__(self) -> None:
-        """Validate ``shard_index`` and ``shard_count`` bounds.
-
-        Raises:
-            ValueError: If ``shard_index < 0``, ``shard_count <= 0``, or ``shard_index >= shard_count``.
-        """
-        if self.shard_index < 0 or self.shard_count <= 0 or self.shard_index >= self.shard_count:
-            raise ValueError(
-                f"Invalid shard_index={self.shard_index} or shard_count={self.shard_count}. "
-                "Require 0 <= shard_index < shard_count."
-            )
+        """Validate ``shard_index`` and ``shard_count`` bounds."""
+        raise_grain_validation_boundary(validate_shard_options_pure(self.shard_index, self.shard_count))
 
     def _repr_name(self) -> str:
         """Return the class display name for ``__repr__``.
@@ -65,7 +107,13 @@ class ShardOptions:
 
 
 class NoSharding(ShardOptions):
-    """Sharding configuration representing a single unpartitioned shard."""
+    """Sharding configuration representing a single unpartitioned shard.
+
+    Attributes:
+        shard_index (int): Zero-based shard index (defaults to ``0``).
+        shard_count (int): Total shard count (defaults to ``1``).
+        drop_remainder (bool): Whether to drop uneven remainder records.
+    """
 
     def __init__(
         self,
@@ -96,7 +144,11 @@ class NoSharding(ShardOptions):
 
 
 class ShardByJaxProcess(ShardOptions):
-    """Sharding configuration partitioning records across active ``zero_jax`` / ``zero_chex`` processes."""
+    """Sharding configuration partitioning records across active ``zero_jax`` / ``zero_chex`` processes.
+
+    Attributes:
+        local_device_count (int): Active local ``zero_jax`` device count.
+    """
 
     def __init__(self, drop_remainder: bool = False) -> None:
         """Initialize ``ShardByJaxProcess`` from active ``zero_jax`` process and local device counts.
@@ -104,10 +156,6 @@ class ShardByJaxProcess(ShardOptions):
         Args:
             drop_remainder (bool): Whether to drop trailing records not divisible by process count.
         """
-        from zero_chex.mocks import get_num_devices_available
-        import zero_optax as _zero_optax  # noqa: F401
-        import zero_chex
-
         proc_idx = zero_jax.process_index()
         proc_cnt = max(zero_jax.process_count(), get_num_devices_available("cpu"))
         local_devs = zero_jax.local_device_count()
@@ -156,6 +204,9 @@ def _place_leaf_on_sharding(
 ) -> ElementTree:
     """Convert and place a single PyTree ``leaf`` onto ``sharding`` via ``GlobalArraySharding`` and ``zero_jax.device_put``.
 
+    Bridges ``JaxArray`` and ``CompilerTensor`` exclusively through ``JAX_COMPILER_TENSOR_ISO``
+    without private attribute access.
+
     Args:
         leaf (ElementTree): Leaf element from a batched PyTree.
         sharding (JaxSharding | GlobalArraySharding | None): Target JAX or Orbax sharding.
@@ -174,8 +225,10 @@ def _place_leaf_on_sharding(
 
     orbax_sharding = sharding if isinstance(sharding, GlobalArraySharding) else GlobalArraySharding()
     if isinstance(sharding, GlobalArraySharding) or num_hosts > 1:
-        local_slice = orbax_sharding.get_local_shard(arr._tensor, host_id=host_id, num_hosts=num_hosts)
-        arr = JaxArray(local_slice) if isinstance(local_slice, CompilerTensor) else arr
+        tensor_val = raise_compiler_boundary(JAX_COMPILER_TENSOR_ISO.to_target(arr))
+        local_slice = orbax_sharding.get_local_shard(tensor_val, host_id=host_id, num_hosts=num_hosts)
+        if isinstance(local_slice, CompilerTensor):
+            arr = raise_compiler_boundary(JAX_COMPILER_TENSOR_ISO.from_target(local_slice))
     target_device = sharding if isinstance(sharding, JaxSharding) else None
     placed: JaxArray = zero_jax.device_put(arr, target_device)
     return placed
@@ -218,4 +271,5 @@ __all__ = [
     "ShardOptions",
     "even_split",
     "put_batch_on_sharding",
+    "validate_shard_options_pure",
 ]

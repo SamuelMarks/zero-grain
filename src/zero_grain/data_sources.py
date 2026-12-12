@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
 import dataclasses
 import os
-from pathlib import Path
 import tempfile
+from collections.abc import Iterator, Sequence
+from pathlib import Path
 from typing import Generic, overload
+
+from ml_switcheroo_ir import Err, Ok, Result
+
+from zero_grain._errors import (
+    DataSourceConfigurationFault,
+    GrainDomainError,
+    IndexOutOfBoundsFault,
+)
+from zero_grain._exceptions import raise_grain_boundary
+from zero_grain._identifiers import parse_non_zero_step
 from zero_grain._types import ElementTree, SliceProtocol, T_co
 
 _DEFAULT_SHARD_EXAMPLES = 5
@@ -37,6 +47,28 @@ def ensure_testdata(testdata_dir: Path | None = None) -> Path:
         shard_path = target_dir / shard_name
         shard_path.write_bytes(("\n".join(records) + "\n").encode("utf-8"))
     return target_dir
+
+
+def validate_array_record_paths_pure(
+    paths: str | os.PathLike[str] | FileInstruction | Sequence[str | os.PathLike[str] | FileInstruction] | None,
+) -> Result[GrainDomainError, None]:
+    """Validate ``ArrayRecordDataSource`` ``paths`` purely without raising exceptions.
+
+    Args:
+        paths (str | os.PathLike[str] | FileInstruction | Sequence[str | os.PathLike[str] | FileInstruction] | None):
+            Candidate path, instruction, or sequence of paths/instructions.
+
+    Returns:
+        Result[GrainDomainError, None]: ``Ok(None)`` or ``Err(DataSourceConfigurationFault)``.
+    """
+    if isinstance(paths, Sequence) and not isinstance(paths, (str, bytes)) and len(paths) == 0:
+        return Err(
+            DataSourceConfigurationFault(
+                source_name="ArrayRecordDataSource",
+                detail="paths must not be an empty sequence",
+            )
+        )
+    return Ok(None)
 
 
 @dataclasses.dataclass
@@ -85,15 +117,27 @@ class RandomAccessDataSource(Generic[T_co]):
 
         Returns:
             T_co: Record value at ``record_key``.
-
-        Raises:
-            IndexError: Always raised on the base ``RandomAccessDataSource``.
         """
-        raise IndexError(f"RandomAccessDataSource index {record_key} out of range")
+        return raise_grain_boundary(
+            Err(
+                IndexOutOfBoundsFault(
+                    container_name="RandomAccessDataSource",
+                    index=record_key,
+                    length=0,
+                    message=f"RandomAccessDataSource index {record_key} out of range",
+                )
+            )
+        )
 
 
 class RangeDataSource(RandomAccessDataSource[int]):
-    """Random-access data source yielding integers from a Python ``range``."""
+    """Random-access data source yielding integers from a Python ``range``.
+
+    Attributes:
+        start (int): Inclusive start of the integer range.
+        stop (int): Exclusive end of the integer range.
+        step (int): Non-zero step increment between consecutive values.
+    """
 
     def __init__(self, start: int = 0, stop: int = 10, step: int = 1) -> None:
         """Initialize ``RangeDataSource``.
@@ -102,17 +146,13 @@ class RangeDataSource(RandomAccessDataSource[int]):
             start (int): Inclusive start of the integer range.
             stop (int): Exclusive end of the integer range.
             step (int): Step increment between consecutive values (must be non-zero).
-
-        Raises:
-            ValueError: If ``step == 0``.
         """
         super().__init__()
-        if step == 0:
-            raise ValueError("RangeDataSource step must not be zero")
+        validated_step = raise_grain_boundary(parse_non_zero_step(step))
         self.start = start
         self.stop = stop
-        self.step = step
-        self._range = range(start, stop, step)
+        self.step = int(validated_step)
+        self._range = range(start, stop, self.step)
 
     def __len__(self) -> int:
         """Return the number of integers in the range.
@@ -130,12 +170,19 @@ class RangeDataSource(RandomAccessDataSource[int]):
 
         Returns:
             int: Value at ``record_key``.
-
-        Raises:
-            IndexError: If ``record_key`` is out of bounds.
         """
-        if record_key < 0 or record_key >= len(self._range):
-            raise IndexError(f"RangeDataSource index {record_key} out of range")
+        total = len(self._range)
+        if record_key < 0 or record_key >= total:
+            return raise_grain_boundary(
+                Err(
+                    IndexOutOfBoundsFault(
+                        container_name="RangeDataSource",
+                        index=record_key,
+                        length=total,
+                        message=f"RangeDataSource index {record_key} out of range",
+                    )
+                )
+            )
         return self._range[record_key]
 
     def __repr__(self) -> str:
@@ -148,7 +195,11 @@ class RangeDataSource(RandomAccessDataSource[int]):
 
 
 class SharedMemoryDataSource(RandomAccessDataSource[T_co]):
-    """In-memory random-access data source shareable across worker processes."""
+    """In-memory random-access data source shareable across worker processes.
+
+    Attributes:
+        name (str | None): Optional identifier for the shared memory segment.
+    """
 
     def __init__(
         self,
@@ -224,9 +275,6 @@ class SharedMemoryDataSource(RandomAccessDataSource[T_co]):
 
         Returns:
             T_co | list[T_co]: Element or list of elements at ``record_key``.
-
-        Raises:
-            IndexError: If an integer ``record_key`` is out of bounds.
         """
         total = len(self._elements)
         if isinstance(record_key, SliceProtocol):
@@ -234,7 +282,16 @@ class SharedMemoryDataSource(RandomAccessDataSource[T_co]):
             return [self._elements[i] for i in range(start, stop, step)]
         resolved = record_key + total if record_key < 0 else record_key
         if resolved < 0 or resolved >= total:
-            raise IndexError(f"SharedMemoryDataSource index {record_key} out of range for length {total}")
+            return raise_grain_boundary(
+                Err(
+                    IndexOutOfBoundsFault(
+                        container_name="SharedMemoryDataSource",
+                        index=record_key,
+                        length=total,
+                        message=f"SharedMemoryDataSource index {record_key} out of range for length {total}",
+                    )
+                )
+            )
         return self._elements[resolved]
 
     def __iter__(self) -> Iterator[T_co]:
@@ -274,7 +331,13 @@ InMemoryDataSource = SharedMemoryDataSource
 
 
 class ArrayRecordDataSource(RandomAccessDataSource[bytes]):
-    """Random-access data source for reading records from ArrayRecord files."""
+    """Random-access data source for reading records from ArrayRecord files.
+
+    Attributes:
+        paths (str | os.PathLike[str] | FileInstruction | Sequence[str | os.PathLike[str] | FileInstruction] | None):
+            Configured shard paths or ``FileInstruction`` entries.
+        reader_options (dict[str, str] | None): Optional reader configuration dictionary.
+    """
 
     def __init__(
         self,
@@ -289,13 +352,9 @@ class ArrayRecordDataSource(RandomAccessDataSource[bytes]):
             paths (str | os.PathLike[str] | FileInstruction | Sequence[str | os.PathLike[str] | FileInstruction] | None):
                 Single path/instruction or non-empty sequence of paths/instructions.
             reader_options (dict[str, str] | None): Optional reader configuration dictionary.
-
-        Raises:
-            ValueError: If ``paths`` is an empty sequence.
         """
         super().__init__()
-        if isinstance(paths, Sequence) and not isinstance(paths, (str, bytes)) and len(paths) == 0:
-            raise ValueError("paths must not be an empty sequence")
+        raise_grain_boundary(validate_array_record_paths_pure(paths))
         self.paths = paths
         self.reader_options = reader_options
         self._records: list[bytes] = self._build_records(paths)
@@ -371,12 +430,18 @@ class ArrayRecordDataSource(RandomAccessDataSource[bytes]):
 
         Returns:
             bytes: Raw byte payload for ``record_key``.
-
-        Raises:
-            IndexError: If ``record_key`` is out of bounds.
         """
         if record_key < 0 or record_key >= self._num_records:
-            raise IndexError(f"ArrayRecordDataSource index {record_key} out of range")
+            return raise_grain_boundary(
+                Err(
+                    IndexOutOfBoundsFault(
+                        container_name="ArrayRecordDataSource",
+                        index=record_key,
+                        length=self._num_records,
+                        message=f"ArrayRecordDataSource index {record_key} out of range",
+                    )
+                )
+            )
         return self._records[record_key]
 
     def __repr__(self) -> str:
@@ -396,4 +461,5 @@ __all__ = [
     "RangeDataSource",
     "SharedMemoryDataSource",
     "ensure_testdata",
+    "validate_array_record_paths_pure",
 ]

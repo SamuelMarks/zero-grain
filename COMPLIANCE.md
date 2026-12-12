@@ -1,8 +1,8 @@
 # API Compliance Declaration
 
-`zero-grain` is a standalone, zero-runtime-dependency implementation of Google's **Grain (`grain` / `grain.python`)** API surface and execution semantics, grounded against `ml-switcheroo-ir` and `ml-ecosystem-snapshots` (`v0.0.5`).
+`zero-grain` is an API-compatible implementation of Google's **Grain (`grain` / `grain.python` / `grain.experimental`)** API surface and deterministic execution semantics, built over a Haskell-inspired pure algebraic core grounded against `ml-switcheroo-ir` (`v0.0.9`), `ml-switcheroo-compiler` (`v0.0.4`), and `ml-ecosystem-snapshots` (`v0.0.9`).
 
-- **100% Documentation Coverage**: Maintained across module, file, class, function, method, argument, and return annotations (`interrogate -vv -f 100` & `scripts/check_docstrings.py`).
-- **100% Test Coverage**: Maintained across function, line, and branch metrics (`pytest --cov=src --cov=scripts --cov-branch --cov-fail-under=100`).
-- **Strong Static Typing**: Maintained under `mypy --strict` with zero `Any`, `object`, `cast`, or dynamic reflection (`getattr`/`setattr`) in `src/` and `scripts/`.
-- **Zero 3rd Party Runtime Dependencies**: Maintained (`requirements.txt` has zero runtime dependencies; verified by `scripts/check_deps.py`).
+- **100% Documentation Coverage**: Maintained across module, file, class, attribute, function, method, argument, return, and exception sections (`interrogate -c pyproject.toml -vv -f 100 src scripts tests` & `python3 scripts/check_docstrings.py src scripts tests`).
+- **100% Test Coverage**: Maintained across function, line, and branch metrics with zero `# pragma: no cover` exclusions (`pytest --cov=src --cov=scripts --cov-branch --cov-report=json --cov-fail-under=100` & `python3 scripts/check_function_coverage.py`).
+- **Strong Static Typing [Inspired by Haskell]**: Maintained under `mypy --strict src scripts tests` and `python3 scripts/check_typing_discipline.py src scripts tests` with explicit type annotations everywhere, closed algebraic sum types (`GrainDomainError`, `DatasetStage`), refined `NewType` smart constructors, `JsonCodec`, `CheckedIso`, `FrontendDialectContract`, and cumulative covariant `ProvenGraph[AcyclicAndSchemaPhase]` witnesses — with zero `Any`, zero `object`, zero `cast`, zero `# type: ignore`, and zero dynamic reflection (`getattr`/`setattr`/`hasattr`/`delattr`) or dunder tricks.
+- **Minimal Used-Only Runtime Dependencies**: Runtime `requirements.txt` depends strictly on actively imported `ml-switcheroo-ir` (`v0.0.9`), `ml-switcheroo-compiler` (`v0.0.4`), and sibling `zero-{jax,chex,flax,orbax}` packages (`ml-ecosystem-snapshots` `v0.0.9` is test-only; `ml-switcheroo` is omitted; verified bidirectionally by `python3 scripts/check_deps.py src`).

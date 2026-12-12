@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from pathlib import Path
-import sys
+
 import numpy as np
 import pytest
 
@@ -267,24 +268,40 @@ def test_tree_and_operations_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None
     assert spec_like(np.zeros((2, 3), dtype=np.int32)) == "int32[2, 3]"
 
     class _NT1(NamedTuple):
-        """First NamedTuple for structure mismatch testing."""
+        """First NamedTuple for structure mismatch testing.
+
+        Attributes:
+            a (int): First field.
+        """
 
         a: int
 
     class _NT2(NamedTuple):
-        """Second NamedTuple for structure mismatch testing."""
+        """Second NamedTuple for structure mismatch testing.
+
+        Attributes:
+            b (int): Second field.
+        """
 
         b: int
 
     @dataclass
     class _StdDC1:
-        """First standard dataclass for structure mismatch testing."""
+        """First standard dataclass for structure mismatch testing.
+
+        Attributes:
+            x (int): First field.
+        """
 
         x: int
 
     @dataclass
     class _StdDC2:
-        """Second standard dataclass for structure mismatch testing."""
+        """Second standard dataclass for structure mismatch testing.
+
+        Attributes:
+            y (int): Second field.
+        """
 
         y: int
 
@@ -414,11 +431,12 @@ def test_dataset_and_dataloader_branches() -> None:
     )
     assert list(dl_meta_seq) == [42]
 
-    from zero_grain._types import JaxArray
     import zero_jax
 
-    raw_key = zero_jax.random.PRNGKey(11)
-    assert isinstance(raw_key, JaxArray)
+    from zero_grain._rng import _as_jax_key
+
+    raw_key = _as_jax_key(zero_jax.random.PRNGKey(11))
+    assert raw_key.shape == (2,)
     key_sampler = IndexSampler(num_records=3, shuffle=True, seed=raw_key)
     assert len(key_sampler) == 3
 
@@ -1099,26 +1117,413 @@ def test_scripts_execution(tmp_path: Path) -> None:
 
     assert Path("src/zero_grain/py.typed").is_file()
     pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
-    assert 'follow_imports = "silent"\nignore_missing_imports = true' in pyproject_text
+    assert 'follow_imports = "silent"' in pyproject_text and "strict = true" in pyproject_text
     ci_text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
-    assert "ml_switcheroo_compiler.__file__" in ci_text and "py.typed" in ci_text
+    assert "--strict-v009" in ci_text and "check_function_coverage.py" in ci_text
 
 
 def test_lint_typing_entrypoint() -> None:
     """Verify ``scripts/lint_typing.py`` delegates to ``check_typing_discipline.main``."""
-    from types import ModuleType
     import scripts.lint_typing as lt
-    from zero_grain._types import (
-        _bridge_compiler_compat,
-        _is_core_tensor_compat,
-        _is_eager_registry_compat,
-        _is_numpy_eager_compat,
-    )
 
-    empty_mod = ModuleType("empty_mod")
-    assert _is_eager_registry_compat(empty_mod) is False
-    assert _is_numpy_eager_compat(empty_mod) is False
-    assert _is_core_tensor_compat(empty_mod) is False
-    _bridge_compiler_compat(empty_mod, empty_mod, empty_mod)
-    _bridge_compiler_compat()
     assert lt.main(["scripts/lint_typing.py"]) == 0
+
+
+def test_upgraded_scripts_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise all branches across upgraded dependency, typing, docstring, compliance, and function coverage scripts.
+
+    Args:
+        tmp_path (Path): Pytest temporary directory fixture.
+        monkeypatch (pytest.MonkeyPatch): Pytest monkeypatch fixture.
+    """
+    from ml_ecosystem_snapshots import (
+        IdentifierValidationFault,
+        SnapshotNotFoundFault,
+        prove_envelope_valid,
+    )
+    from ml_ecosystem_snapshots.models import SnapshotEnvelope
+    from ml_switcheroo_ir import Err, Ok, Valid, invalid_one
+
+    from scripts import check_function_coverage
+
+    # 1. check_deps: parse_requirements_modules, collect_imported_modules, check_manifest_used_deps
+    assert check_deps._normalize_pkg_to_module("zero-jax.git") == "zero_jax"
+    assert check_deps.parse_requirements_modules(tmp_path / "missing_reqs.txt") == {}
+    assert check_deps.collect_imported_modules(tmp_path / "missing_src") == set()
+
+    reqs_file = tmp_path / "requirements.txt"
+    reqs_file.write_text(
+        chr(10).join(
+            [
+                "# comment",
+                "-r other.txt",
+                "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl",
+                "https://github.com/SamuelMarks/ml-switcheroo/releases/download/v0.0.6/ml_switcheroo-0.0.6-py3-none-any.whl",
+                "git+https://github.com/SamuelMarks/zero-jax.git@main",
+                "https://github.com/SamuelMarks/unknown.whl",
+                "git+invalid_url",
+                "python-cdd>=0.0.99",
+                "unapproved-pkg>=1.0",
+                "===bad_line",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    parsed_mods = check_deps.parse_requirements_modules(reqs_file)
+    assert {"ml_switcheroo_ir", "ml_switcheroo", "zero_jax", "cdd", "unapproved_pkg"} <= set(parsed_mods.keys())
+
+    sample_src = tmp_path / "src_sample"
+    sample_src.mkdir()
+    (sample_src / "good.py").write_text(
+        "import os\nimport zero_grain\nimport zero_flax\nfrom ml_switcheroo_ir import Ok\n",
+        encoding="utf-8",
+    )
+    (sample_src / "bad_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+    (sample_src / "forbidden_ml.py").write_text("import ml_switcheroo\n", encoding="utf-8")
+    assert len(check_deps.check_file(sample_src / "forbidden_ml.py")) == 1
+
+    used_mods = check_deps.collect_imported_modules(sample_src)
+    assert "zero_flax" in used_mods and "ml_switcheroo_ir" in used_mods
+
+    manifest_errs = check_deps.check_manifest_used_deps(reqs_file, sample_src)
+    assert any("Forbidden package 'ml_switcheroo'" in e for e in manifest_errs)
+    assert any("Unapproved non-test dependency 'unapproved_pkg'" in e for e in manifest_errs)
+    assert any("Unused runtime dependency 'zero_jax'" in e for e in manifest_errs)
+    assert any("Imported external module 'zero_flax'" in e for e in manifest_errs)
+
+    bad_work_dir = tmp_path / "bad_work"
+    (bad_work_dir / "src").mkdir(parents=True)
+    (bad_work_dir / "src" / "m.py").write_text('"""Doc."""\nimport os\n', encoding="utf-8")
+    (bad_work_dir / "requirements.txt").write_text("pydantic>=2.0\n", encoding="utf-8")
+    monkeypatch.chdir(bad_work_dir)
+    assert check_deps.main(["src"]) == 1
+    monkeypatch.undo()
+
+    # 2. check_typing_discipline: new operator, cdd, pragma, dunder def, and direct dunder call bans
+    extra_bad_typing = tmp_path / "extra_bad_typing.py"
+    extra_bad_typing.write_text(
+        chr(10).join(
+            [
+                "from operator import add, " + "attrgetter",
+                "from cdd import parse, " + "_DynamicAttrType",
+                "import operator",
+                "class BadDunders:",
+                "    def __" + "getattr__(self, key: str) -> int:  #" + " pragma: no cover",
+                "        fn = operator." + "attrgetter",
+                "        v = operator." + "itemgetter(0)([1])",
+                "        n = [1].__" + "len__()",
+                "        self." + "setattr('k', 1)",
+                "        super().__init__()",
+                "        return len(key) + int(v) + n + (0 if fn else 1)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    extra_typing_errs = check_typing_discipline.check_file_typing(extra_bad_typing)
+    assert len(extra_typing_errs) >= 6
+    assert check_typing_discipline.main([]) == 0
+
+    # 3. check_docstrings: src/ Attributes: and Raises: rules
+    fake_src_tree = tmp_path / "src" / "pkg"
+    fake_src_tree.mkdir(parents=True)
+    doc_src_file = fake_src_tree / "sample_mod.py"
+    doc_src_file.write_text(
+        chr(10).join(
+            [
+                '"""Sample runtime module."""',
+                "from typing import NoReturn, Protocol",
+                "import typing",
+                "",
+                "class ProtoSkipped(Protocol):",
+                '    """Protocol skipped for Attributes check."""',
+                "    field_a: int",
+                "",
+                "class SubProtoSkipped(typing.Protocol):",
+                '    """Qualified protocol skipped."""',
+                "    field_b: int",
+                "",
+                "class MissingAttrsSection:",
+                '    """Public class missing Attributes section."""',
+                "    x: int = 1",
+                "",
+                "class PartialAttrsSection:",
+                '    """Public class missing one attribute entry.',
+                "",
+                "    Attributes:",
+                "        x (int): Documented x.",
+                '    """',
+                "    x: int = 1",
+                "    y: int = 2",
+                "",
+                "def raises_no_doc() -> int:",
+                '    """Raise ValueError without Raises section."""',
+                "    raise ValueError('boom')",
+                "",
+                "def noreturn_no_raises() -> NoReturn:",
+                '    """Return NoReturn without Raises section."""',
+                "    raise AssertionError('unhandled')",
+                "",
+                "def qual_noreturn_no_raises() -> typing.NoReturn:",
+                '    """Qualified NoReturn without Raises section."""',
+                "    raise AssertionError('unhandled')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    src_doc_errs = check_docstrings.check_file_docstrings(doc_src_file)
+    assert len(src_doc_errs) == 6
+
+    # 4. calc_compliance: non-mapping and non-mapping categories fallback branches
+    non_obj_snap = tmp_path / "non_obj.json"
+    non_obj_snap.write_text("[1, 2, 3]", encoding="utf-8")
+    assert calc_compliance.calculate_compliance(non_obj_snap) == (0, 0, [])
+    bad_cats_snap = tmp_path / "bad_cats.json"
+    bad_cats_snap.write_text('{"categories": "not_a_dict"}', encoding="utf-8")
+    assert calc_compliance.calculate_compliance(bad_cats_snap) == (0, 0, [])
+    mixed_cats_snap = tmp_path / "mixed_cats.json"
+    mixed_cats_snap.write_text(
+        '{"schema_version": "2.0.0", "target": "", "categories": {"s": "not_seq", "a": ["str_item", {"name": ""}, {"name": "DataLoader"}]}}',
+        encoding="utf-8",
+    )
+    assert calc_compliance.calculate_compliance(mixed_cats_snap) == (1, 1, [])
+    bad_hyd_snap = tmp_path / "bad_hyd.json"
+    bad_hyd_snap.write_text(
+        '{"schema_version": "2.0.0", "target": "grain", "version": "0.2.16", "categories": {"bad cat!": []}}',
+        encoding="utf-8",
+    )
+    assert calc_compliance.calculate_compliance(bad_hyd_snap) == (0, 0, [])
+    bad_target_snap = tmp_path / "bad_target.json"
+    bad_target_snap.write_text(
+        '{"schema_version": "2.0.0", "target": "bad target!", "version": "0.2.16", "categories": {}}',
+        encoding="utf-8",
+    )
+    assert calc_compliance.calculate_compliance(bad_target_snap) == (0, 0, [])
+
+    # 5. check_compliance: v0.0.9 ProvenSnapshot and monoid audit branches
+    proven_res = check_compliance.build_proven_grain_v009_snapshot()
+    assert isinstance(proven_res, Ok)
+    empty_audit = check_compliance.audit_sources_with_v009_monoids(tmp_path / "no_dir", proven_res.value)
+    assert isinstance(empty_audit, Ok)
+    bad_src_dir = tmp_path / "bad_audit_src"
+    bad_src_dir.mkdir()
+    (bad_src_dir / "__init__.py").write_text("def broken(:\n", encoding="utf-8")
+    err_audit = check_compliance.audit_sources_with_v009_monoids(bad_src_dir, proven_res.value)
+    assert isinstance(err_audit, Err)
+
+    valid_v2_file = tmp_path / "valid_v2.json"
+    valid_v2_file.write_text(
+        Path("snapshots/pygrain_v0.2.16.dev20260112.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    c_v2, t_v2, errs_v2 = check_compliance.verify_snapshot_v009(snapshot_path=valid_v2_file, strict_all=True)
+    assert c_v2 == t_v2 and t_v2 > 0 and errs_v2 == []
+    assert check_compliance.main(["--strict-v009"]) == 0
+
+    from unittest import mock
+
+    env_live = SnapshotEnvelope(schema_version="2.0.0", target="grain", version="0.2.16", categories={"array": []})
+    proven_live = prove_envelope_valid(env_live)
+    assert isinstance(proven_live, Valid)
+    with mock.patch("scripts.check_compliance.extract_snapshot", side_effect=lambda _fw: Ok(proven_live.value)):
+        assert isinstance(check_compliance.build_proven_grain_v009_snapshot(), Ok)
+
+    bad_live_env = SnapshotEnvelope(schema_version="2.0.0", target="bad target!", version="0.2.16", categories={})
+    bad_live_proven = proven_live.value.model_copy(update={"envelope": bad_live_env})
+    with mock.patch("scripts.check_compliance.extract_snapshot", side_effect=lambda _fw: Ok(bad_live_proven)):
+        assert isinstance(check_compliance.build_proven_grain_v009_snapshot(), Ok)
+
+    with (
+        mock.patch(
+            "scripts.check_compliance.extract_snapshot",
+            side_effect=lambda _fw: Err(SnapshotNotFoundFault(target="grain")),
+        ),
+        mock.patch(
+            "scripts.check_compliance.prove_envelope_valid",
+            side_effect=lambda _e: invalid_one(
+                IdentifierValidationFault(field="framework_id", raw_value="", reason="bad")
+            ),
+        ),
+    ):
+        assert isinstance(check_compliance.build_proven_grain_v009_snapshot(), Err)
+        assert check_compliance._load_snapshot_payload(check_compliance.DEFAULT_V009_SNAPSHOT_PATH) is None
+
+    with (
+        mock.patch(
+            "scripts.check_compliance.extract_snapshot",
+            side_effect=lambda _fw: Err(SnapshotNotFoundFault(target="grain")),
+        ),
+        mock.patch(
+            "scripts.check_compliance.upgrade_to_hydrated",
+            side_effect=lambda _p: invalid_one(IdentifierValidationFault(field="cat", raw_value="", reason="hyd")),
+        ),
+    ):
+        assert isinstance(check_compliance.build_proven_grain_v009_snapshot(), Err)
+
+    with (
+        mock.patch(
+            "scripts.check_compliance.extract_snapshot",
+            side_effect=lambda _fw: Err(SnapshotNotFoundFault(target="grain")),
+        ),
+        mock.patch(
+            "scripts.check_compliance.upgrade_to_deterministic",
+            side_effect=lambda _p: invalid_one(IdentifierValidationFault(field="det", raw_value="", reason="det")),
+        ),
+    ):
+        assert isinstance(check_compliance.build_proven_grain_v009_snapshot(), Err)
+
+    with mock.patch(
+        "scripts.check_compliance.audit_sources_with_v009_monoids",
+        side_effect=lambda _s, _p: Err("forced audit failure"),
+    ):
+        assert check_compliance.verify_snapshot_v009(strict_all=True)[2] == [
+            "AST compliance audit failed: forced audit failure"
+        ]
+
+    with (
+        mock.patch("scripts.check_compliance._load_snapshot_payload", side_effect=lambda _p: {"categories": "bad"}),
+        mock.patch("scripts.check_compliance.build_proven_grain_v009_snapshot", side_effect=lambda: Err("skip")),
+    ):
+        assert check_compliance.verify_snapshot_v009(strict_all=True) == (0, 0, [])
+
+    assert check_compliance.verify_snapshot_v009(snapshot_path=mixed_cats_snap, strict_all=True)[1] == 0
+    assert check_compliance.verify_snapshot_v009(snapshot_path=bad_hyd_snap, strict_all=True)[1] == 0
+    assert check_compliance.verify_snapshot_v009(snapshot_path=bad_target_snap, strict_all=True)[1] == 0
+
+    # 6. check_function_coverage: codec round-trip, valid pass, and every error branch
+    assert check_function_coverage.main([str(tmp_path / "missing_cov.json"), str(tmp_path)]) == 1
+    bad_json_cov = tmp_path / "bad_json_cov.json"
+    bad_json_cov.write_text("{not_json", encoding="utf-8")
+    assert len(check_function_coverage.check_function_coverage(bad_json_cov, ())) == 1
+
+    for bad_payload in (
+        "[]",
+        '{"files": []}',
+        '{"files": {"a.py": []}}',
+        '{"files": {"a.py": {"executed_lines": "bad"}}}',
+        '{"files": {"a.py": {"executed_lines": ["x"]}}}',
+        '{"files": {"a.py": {"executed_lines": [1], "excluded_lines": "bad"}}}',
+        '{"files": {"a.py": {"executed_lines": [1], "missing_lines": "bad"}}}',
+        '{"files": {"a.py": {"executed_lines": [1], "functions": {"f": {"executed_lines": "bad"}}}}}',
+        '{"files": {"a.py": {"executed_lines": [1], "functions": {"f": {"executed_lines": [1], "missing_lines": "bad"}}}}}',
+        '{"files": {"a.py": {"executed_lines": [1], "functions": {"f": {"executed_lines": [1], "missing_branches": "bad"}}}}}',
+        '{"files": {"a.py": {"executed_lines": [1], "functions": {"f": {"executed_lines": [1], "missing_branches": [[1]]}}}}}',
+    ):
+        bad_cov_p = tmp_path / "bad_schema_cov.json"
+        bad_cov_p.write_text(bad_payload, encoding="utf-8")
+        assert len(check_function_coverage.check_function_coverage(bad_cov_p, ())) == 1
+
+    cov_target_dir = tmp_path / "cov_pkg"
+    cov_target_dir.mkdir()
+    cov_py = cov_target_dir / "mod.py"
+    cov_py.write_text(
+        chr(10).join(
+            [
+                '"""Sample covered module."""',
+                "import abc",
+                "import typing",
+                "from typing import overload",
+                "",
+                "@overload",
+                "def ov(x: int) -> int: ...",
+                "@typing.overload",
+                "def ov(x: str) -> str: ...",
+                "def ov(x: int | str) -> int | str:",
+                '    """Overload implementation."""',
+                "    def _nested() -> int:",
+                "        return 1",
+                "    return x",
+                "",
+                "class ProtoStub:",
+                '    """Stub class."""',
+                "    @abc.abstractmethod",
+                "    def ab(self) -> int:",
+                '        """Abstract."""',
+                "        ...",
+                "    def ellip(self) -> int:",
+                '        """Ellipsis stub."""',
+                "        ...",
+                "",
+                "def unexecuted_fn() -> int:",
+                '    """Never called."""',
+                "    return 99",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    unlisted_py = cov_target_dir / "unlisted.py"
+    unlisted_py.write_text('"""Unlisted."""\nX = 1\n', encoding="utf-8")
+
+    partial_cov = tmp_path / "partial_cov.json"
+    report_obj = check_function_coverage.CoverageReportData(
+        files=(
+            (
+                cov_py.as_posix(),
+                check_function_coverage.FileCoverageEntry(
+                    executed_lines=(12, 14),
+                    excluded_lines=(),
+                    missing_lines=(28,),
+                    functions=(
+                        check_function_coverage.FunctionCoverageEntry(
+                            name="unexecuted_fn",
+                            executed_lines=(),
+                            missing_lines=(28,),
+                            missing_branches=((28, 29),),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    )
+    encoded_cov = check_function_coverage.COVERAGE_REPORT_JSON_CODEC.encode(report_obj)
+    import json
+
+    raw_cov_str = json.dumps(encoded_cov)
+    partial_cov.write_text(raw_cov_str, encoding="utf-8")
+    errs_partial = check_function_coverage.check_function_coverage(
+        partial_cov,
+        (str(cov_target_dir), str(tmp_path / "nonexistent_cov_target")),
+    )
+    assert len(errs_partial) >= 4
+    assert check_function_coverage.main([str(partial_cov), str(cov_target_dir)]) == 1
+
+    clean_dir = tmp_path / "clean_cov_pkg"
+    clean_dir.mkdir()
+    clean_py = clean_dir / "ok.py"
+    clean_py.write_text(
+        chr(10).join(
+            [
+                '"""Clean."""',
+                "class C:",
+                '    """Class."""',
+                "    @staticmethod",
+                "    def f() -> int:",
+                '        """Return 1."""',
+                "        return 1",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    nofunc_py = clean_dir / "nofunc.py"
+    nofunc_py.write_text('"""No funcs."""\nVAL = 1\n', encoding="utf-8")
+    clean_cov = tmp_path / "clean_cov.json"
+    clean_cov.write_text(
+        json.dumps(
+            {
+                "files": {
+                    clean_py.as_posix(): {
+                        "executed_lines": [1, 2, 4, 5, 7],
+                        "excluded_lines": [],
+                        "missing_lines": [],
+                        "functions": {
+                            "": {"executed_lines": [1, 2]},
+                            "f": {"executed_lines": [7], "missing_lines": []},
+                        },
+                    },
+                    nofunc_py.as_posix(): {
+                        "executed_lines": [1, 2],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert check_function_coverage.main([str(clean_cov), str(clean_dir)]) == 0

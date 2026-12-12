@@ -39,14 +39,43 @@ test = ["requirements-test.txt"]
 packages = ["src/zero_grain"]
 
 [tool.ruff]
+target-version = "py310"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "D100", "D101", "D102", "D103", "D104", "D105", "D107", "D401", "D417"]
-ignore = ["E501"]
+select = [
+    "E",
+    "F",
+    "UP",
+    "B",
+    "I",
+    "D100",
+    "D101",
+    "D102",
+    "D103",
+    "D104",
+    "D105",
+    "D107",
+    "D401",
+    "D417",
+    "ANN401",
+    "PGH003",
+    "TID251",
+]
+ignore = ["E501", "UP007"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any".msg = "Do not use typing.Any; define an explicit ADT, TypeVar, or Protocol."
+"typing_extensions.Any".msg = "Do not use typing_extensions.Any; define an explicit ADT, TypeVar, or Protocol."
+"typing.cast".msg = "Do not use typing.cast; narrow types structurally via match, isinstance, or TypeGuard."
+"typing_extensions.cast".msg = "Do not use typing_extensions.cast; narrow types structurally."
+"operator.attrgetter".msg = "Do not use operator.attrgetter; use explicit typed accessors."
+"operator.itemgetter".msg = "Do not use operator.itemgetter; use explicit typed accessors."
+"operator.methodcaller".msg = "Do not use operator.methodcaller; use explicit typed method calls."
+"cdd._DynamicAttrType".msg = "Do not use cdd._DynamicAttrType."
 
 [tool.coverage.run]
 source = ["src", "scripts"]
@@ -56,11 +85,10 @@ branch = true
 fail_under = 100
 show_missing = true
 exclude_lines = [
-    "pragma: no cover",
-    "if TYPE_CHECKING:",
     "if __name__ == .__main__.:",
     "@abstractmethod",
-    '^\s*\.\.\.\s*$',
+    "assert_never\\(",
+    '^\\s*\\.\\.\\.\\s*$',
 ]
 
 [tool.pytest.ini_options]
@@ -74,6 +102,7 @@ pythonpath = [
     "../zero-optax/src",
     "../ml-switcheroo-ir/src",
     "../ml-switcheroo-compiler/src",
+    "../ml-ecosystem-snapshots/src",
 ]
 
 [tool.mypy]
@@ -88,18 +117,22 @@ mypy_path = [
     "../zero-optax/src",
     "../ml-switcheroo-ir/src",
     "../ml-switcheroo-compiler/src",
+    "../ml-ecosystem-snapshots/src",
 ]
 explicit_package_bases = true
 files = ["src", "tests", "scripts"]
 strict = true
 disallow_any_explicit = true
 disallow_any_generics = true
+disallow_any_decorated = true
 disallow_subclassing_any = true
+disallow_untyped_calls = true
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true
 disallow_untyped_decorators = true
 no_implicit_optional = true
+no_implicit_reexport = true
 warn_redundant_casts = true
 warn_unused_ignores = true
 warn_no_return = true
@@ -107,10 +140,19 @@ warn_return_any = true
 warn_unused_configs = true
 warn_unreachable = true
 strict_equality = true
+extra_checks = true
+enable_error_code = [
+    "ignore-without-code",
+    "redundant-expr",
+    "truthy-bool",
+    "possibly-undefined",
+    "redundant-self",
+]
 
 [[tool.mypy.overrides]]
 module = ["tests", "tests.*"]
 disallow_untyped_decorators = false
+disallow_any_decorated = false
 disallow_subclassing_any = false
 disallow_untyped_calls = false
 
@@ -120,6 +162,8 @@ module = [
     "ml_switcheroo_ir.*",
     "ml_switcheroo_compiler",
     "ml_switcheroo_compiler.*",
+    "ml_ecosystem_snapshots",
+    "ml_ecosystem_snapshots.*",
     "zero_chex",
     "zero_chex.*",
     "zero_flax",
@@ -132,7 +176,7 @@ module = [
     "zero_orbax.*",
 ]
 follow_imports = "silent"
-ignore_missing_imports = true
+disallow_any_explicit = false
 
 [[tool.mypy.overrides]]
 module = [
@@ -140,7 +184,6 @@ module = [
     "parameterized.*",
     "numpy",
     "pytest",
-        "ml_ecosystem_snapshots.*",
 ]
 ignore_missing_imports = true
 follow_imports = "skip"
@@ -151,7 +194,13 @@ disable_error_code = ["import-untyped"]
 fail-under = 100
 ignore-init-module = false
 ignore-init-method = false
+ignore-magic = false
+ignore-module = false
+ignore-nested-functions = false
 ignore-nested-classes = false
 ignore-private = false
+ignore-property-decorators = false
 ignore-semiprivate = false
+ignore-setters = false
 ignore-overloaded-functions = true
+exclude = ["setup.py", "docs", "build", "dist", ".venv", ".git"]

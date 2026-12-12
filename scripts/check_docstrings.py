@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""AST-based docstring verifier enforcing 100% module, class, function, arg, and return coverage."""
+"""AST-based docstring verifier enforcing 100% module, class, attribute, function, arg, and return coverage."""
 
 from __future__ import annotations
 
 import ast
-from collections.abc import Sequence
-from pathlib import Path
 import re
 import sys
+from collections.abc import Sequence
+from pathlib import Path
 
 BANNED_PLACEHOLDERS: tuple[str, ...] = (
     "Module docstring.",
@@ -19,7 +19,43 @@ BANNED_PLACEHOLDERS: tuple[str, ...] = (
 )
 
 _ARGS_SECTION_RE = re.compile(r"^\s*Args:\s*$", re.MULTILINE)
+_ATTRS_SECTION_RE = re.compile(r"^\s*Attributes:\s*$", re.MULTILINE)
 _RETURNS_SECTION_RE = re.compile(r"^\s*(Returns|Yields):\s*$", re.MULTILINE)
+_RAISES_SECTION_RE = re.compile(r"^\s*Raises:\s*$", re.MULTILINE)
+
+
+def _extract_section_entries(docstring: str, section_header: str) -> set[str]:
+    """Extract documented entry names under ``section_header`` (e.g. ``Args:`` or ``Attributes:``).
+
+    Args:
+        docstring (str): Raw docstring text.
+        section_header (str): Exact section heading line such as ``"Args:"`` or ``"Attributes:"``.
+
+    Returns:
+        set[str]: Set of entry names stripped of leading ``*`` characters.
+    """
+    lines = docstring.splitlines()
+    in_section = False
+    section_indent: int | None = None
+    documented: set[str] = set()
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if stripped == section_header:
+            in_section = True
+            section_indent = indent
+            continue
+        if in_section:
+            if section_indent is not None and indent <= section_indent and stripped.endswith(":"):
+                in_section = False
+                continue
+            match = re.match(r"^\*{0,2}([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\([^)]*\))?\s*:", stripped)
+            if match:
+                documented.add(match.group(1))
+    return documented
 
 
 def _extract_documented_params(docstring: str) -> set[str]:
@@ -31,28 +67,7 @@ def _extract_documented_params(docstring: str) -> set[str]:
     Returns:
         set[str]: Set of parameter names stripped of leading ``*`` characters.
     """
-    lines = docstring.splitlines()
-    in_args = False
-    args_indent: int | None = None
-    documented: set[str] = set()
-
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        if stripped == "Args:":
-            in_args = True
-            args_indent = indent
-            continue
-        if in_args:
-            if args_indent is not None and indent <= args_indent and stripped.endswith(":"):
-                in_args = False
-                continue
-            match = re.match(r"^\*{0,2}([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\([^)]*\))?\s*:", stripped)
-            if match:
-                documented.add(match.group(1))
-    return documented
+    return _extract_section_entries(docstring, "Args:")
 
 
 def _is_non_none_return(annotation: ast.expr | None) -> bool:
@@ -92,8 +107,106 @@ def _has_yield_in_body(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
+def _has_direct_raise_in_body(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Check whether ``node`` directly raises an exception (excluding nested defs and ``NoReturn`` helpers).
+
+    Args:
+        node (ast.FunctionDef | ast.AsyncFunctionDef): Function AST node.
+
+    Returns:
+        bool: True if ``node`` contains a direct ``raise <exc>`` statement.
+    """
+    if not _is_non_none_return(node.returns) and node.returns is not None:
+        if isinstance(node.returns, ast.Name) and node.returns.id == "NoReturn":
+            return True
+        if isinstance(node.returns, ast.Attribute) and node.returns.attr == "NoReturn":
+            return True
+    stack: list[ast.AST] = list(node.body)
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, ast.Raise) and curr.exc is not None:
+            return True
+        if not isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            stack.extend(ast.iter_child_nodes(curr))
+    return False
+
+
+def _is_src_runtime_file(filepath: Path) -> bool:
+    """Return True if ``filepath`` resides inside the runtime ``src/`` directory.
+
+    Args:
+        filepath (Path): Candidate Python source path.
+
+    Returns:
+        bool: True when ``src`` is in ``filepath.parts``.
+    """
+    return "src" in filepath.parts
+
+
+def _is_protocol_class(node: ast.ClassDef) -> bool:
+    """Return True if ``node`` inherits directly from ``Protocol``.
+
+    Args:
+        node (ast.ClassDef): Class definition AST node.
+
+    Returns:
+        bool: True when ``Protocol`` appears in ``node.bases``.
+    """
+    for base in node.bases:
+        target = base.value if isinstance(base, ast.Subscript) else base
+        if isinstance(target, ast.Name) and target.id == "Protocol":
+            return True
+        if isinstance(target, ast.Attribute) and target.attr == "Protocol":
+            return True
+    return False
+
+
+def _check_class_docstrings(node: ast.ClassDef, filepath: Path) -> list[str]:
+    """Validate class docstring and public ``Attributes:`` entries on ``node``.
+
+    Args:
+        node (ast.ClassDef): Class AST node.
+        filepath (Path): Source file path.
+
+    Returns:
+        list[str]: Violation messages for ``node``.
+    """
+    violations: list[str] = []
+    cls_doc = ast.get_docstring(node)
+    if not cls_doc or not cls_doc.strip():
+        violations.append(f"{filepath}:{node.lineno}: Class '{node.name}' is missing a docstring")
+        return violations
+
+    for banned in BANNED_PLACEHOLDERS:
+        if banned in cls_doc:
+            violations.append(f"{filepath}:{node.lineno}: Class '{node.name}' contains banned placeholder '{banned}'")
+
+    if _is_src_runtime_file(filepath) and not node.name.startswith("_") and not _is_protocol_class(node):
+        public_ann_fields = [
+            stmt.target.id
+            for stmt in node.body
+            if isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and not stmt.target.id.startswith("_")
+            and stmt.target.id != "model_config"
+        ]
+        if public_ann_fields:
+            if not _ATTRS_SECTION_RE.search(cls_doc):
+                violations.append(
+                    f"{filepath}:{node.lineno}: Class '{node.name}' is missing 'Attributes:' section for {public_ann_fields}"
+                )
+            else:
+                doc_attrs = _extract_section_entries(cls_doc, "Attributes:")
+                for field_name in public_ann_fields:
+                    if field_name not in doc_attrs:
+                        violations.append(
+                            f"{filepath}:{node.lineno}: Class '{node.name}' is missing 'Attributes:' entry for '{field_name}'"
+                        )
+    return violations
+
+
 def check_file_docstrings(filepath: Path) -> list[str]:
-    """Verify module, class, function, argument, and return docstrings in ``filepath``.
+    """Verify module, class, attribute, function, argument, return, and raises docstrings in ``filepath``.
 
     Args:
         filepath (Path): Python file to inspect.
@@ -116,17 +229,11 @@ def check_file_docstrings(filepath: Path) -> list[str]:
             if banned in mod_doc:
                 violations.append(f"{filepath}:1: Banned placeholder in module docstring: '{banned}'")
 
+    in_src = _is_src_runtime_file(filepath)
+
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
-            cls_doc = ast.get_docstring(node)
-            if not cls_doc or not cls_doc.strip():
-                violations.append(f"{filepath}:{node.lineno}: Class '{node.name}' is missing a docstring")
-            else:
-                for banned in BANNED_PLACEHOLDERS:
-                    if banned in cls_doc:
-                        violations.append(
-                            f"{filepath}:{node.lineno}: Class '{node.name}' contains banned placeholder '{banned}'"
-                        )
+            violations.extend(_check_class_docstrings(node, filepath))
 
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             fn_doc = ast.get_docstring(node)
@@ -174,6 +281,12 @@ def check_file_docstrings(filepath: Path) -> list[str]:
                 violations.append(
                     f"{filepath}:{node.lineno}: Function '{node.name}' has non-None return annotation "
                     "but is missing 'Returns:' or 'Yields:' section"
+                )
+
+            if in_src and _has_direct_raise_in_body(node) and not _RAISES_SECTION_RE.search(fn_doc):
+                violations.append(
+                    f"{filepath}:{node.lineno}: Function '{node.name}' directly raises an exception "
+                    "but is missing 'Raises:' section"
                 )
 
     return violations

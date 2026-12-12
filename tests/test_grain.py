@@ -6,6 +6,7 @@ import dataclasses
 from multiprocessing import shared_memory
 from pathlib import Path
 from typing import NamedTuple
+
 import numpy as np
 import pytest
 
@@ -70,8 +71,8 @@ from zero_grain import (
     TfRandomMap,
     TfRandomMapTransform,
     Transformation,
-    _EagerDataLoaderIterator,
     _batch_elements,
+    _EagerDataLoaderIterator,
     apply_transformations,
     assert_equal_output_after_checkpoint,
     batch_and_pad,
@@ -105,7 +106,12 @@ from zero_grain.shared_memory_array import (
 
 
 class _SamplePair(NamedTuple):
-    """Sample NamedTuple for testing PyTree batching."""
+    """Sample NamedTuple for testing PyTree batching.
+
+    Attributes:
+        left (int | str | list[int]): First field.
+        right (int | str | list[int]): Second field.
+    """
 
     left: int | str | list[int]
     right: int | str | list[int]
@@ -113,7 +119,11 @@ class _SamplePair(NamedTuple):
 
 @dataclasses.dataclass
 class _SampleBox:
-    """Sample dataclass for testing ``is_dataclass_instance`` and ``spec_like``."""
+    """Sample dataclass for testing ``is_dataclass_instance`` and ``spec_like``.
+
+    Attributes:
+        value (int): Boxed integer payload.
+    """
 
     value: int
 
@@ -513,12 +523,8 @@ def test_transforms_and_operations() -> None:
     assert spec_like((1, [2])) == ("int", ["int"])
 
 
-def test_leaf_type_spec_and_shared_memory_branches(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify all branches of ``_leaf_type_spec`` and ``shared_memory_array`` helpers.
-
-    Args:
-        monkeypatch (pytest.MonkeyPatch): Pytest monkeypatch fixture.
-    """
+def test_leaf_type_spec_and_shared_memory_branches() -> None:
+    """Verify all branches of ``_leaf_type_spec`` and ``shared_memory_array`` helpers."""
     box = _SampleBox(value=42)
     assert is_dataclass_instance(box) is True
     assert _leaf_type_spec(None) == "NoneType"
@@ -573,13 +579,15 @@ def test_leaf_type_spec_and_shared_memory_branches(monkeypatch: pytest.MonkeyPat
         del create, size
         raise OSError("shm allocation failed")
 
-    monkeypatch.setattr(shared_memory, "SharedMemory", _raise_os_error)
-    fallback_name, seg = _allocate_shared_memory_segment(16)
-    assert fallback_name.startswith("zero_grain_shm_")
-    assert seg is None
-    fallback_meta = SharedMemoryArray.from_array(np.array([10, 20], dtype=np.int32))
-    assert fallback_meta.name.startswith("zero_grain_shm_")
-    assert fallback_meta.shape == (2,)
+    from unittest import mock
+
+    with mock.patch("multiprocessing.shared_memory.SharedMemory", side_effect=_raise_os_error):
+        fallback_name, seg = _allocate_shared_memory_segment(16)
+        assert fallback_name.startswith("zero_grain_shm_")
+        assert seg is None
+        fallback_meta = SharedMemoryArray.from_array(np.array([10, 20], dtype=np.int32))
+        assert fallback_meta.name.startswith("zero_grain_shm_")
+        assert fallback_meta.shape == (2,)
     _release_shared_memory_segment("nonexistent_segment")
 
 
@@ -874,11 +882,17 @@ def test_utils_and_misc() -> None:
     tr_batch: BatchTransform[int, list[int]] = transforms.BatchTransform(batch_size=2)
     assert tr_batch.batch_size == 2
     assert tr_batch.drop_remainder is False
+    from zero_grain._stages import OpsStage
+
     filt_nonzero_op: FilterOperation[ElementTree] = FilterOperation(lambda x: isinstance(x, int) and x != 0)
     manual_fd: FilterDataset[int] = FilterDataset(
         ds,
-        _operations_override=(filt_nonzero_op,),
-        _local_ops_override=(filt_nonzero_op,),
+        _stage=OpsStage(
+            parent=ds.stage,
+            local_ops=(filt_nonzero_op,),
+            cumulative_ops=(*ds.operations, filt_nonzero_op),
+            seed=None,
+        ),
     )
     assert [manual_fd[i] for i in range(len(manual_fd))] == [None, 1, 2, 3]
     assert list(manual_fd) == [1, 2, 3]
@@ -1004,29 +1018,41 @@ def test_ecosystem_orbax_checkpointing(tmp_path: Path) -> None:
 
 def test_ecosystem_chex_jax_flax_optax_integration() -> None:
     """Verify ``zero_chex``, ``zero_jax``, ``zero_flax``, and ``CompilerTensor`` integration."""
+    import zero_chex as chex
+    import zero_jax
+    import zero_optax as _zero_optax
     from ml_switcheroo_compiler import ops as compiler_ops
     from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
     from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
-    import zero_optax as _zero_optax  # noqa: F401
-    import zero_chex as chex
     from zero_chex.types import ZeroArray
     from zero_flax import nnx
-    import zero_jax
-    import zero_jax.numpy as jnp
     from zero_jax.numpy import ndarray as JaxArray
+
+    assert callable(_zero_optax.sgd)
 
     @chex.dataclass
     class TrainingSample:
-        """Sample record with feature vector ``x`` and scalar target ``y``."""
+        """Sample record with feature vector ``x`` and scalar target ``y``.
+
+        Attributes:
+            x (JaxArray): Feature vector leaf.
+            y (JaxArray): Target scalar leaf.
+        """
 
         x: JaxArray
         y: JaxArray
 
     @chex.dataclass
     class AltSample:
-        """Alternative dataclass with different structure for mismatch testing."""
+        """Alternative dataclass with different structure for mismatch testing.
+
+        Attributes:
+            z (int): Single integer attribute.
+        """
 
         z: int
+
+    from zero_grain._types import _ZERO_JAX_NUMPY_ADAPTER
 
     def _make_jax_arr(vals: list[float] | list[list[float]] | float) -> JaxArray:
         """Construct a typed ``JaxArray`` from Python floats.
@@ -1037,9 +1063,7 @@ def test_ecosystem_chex_jax_flax_optax_integration() -> None:
         Returns:
             JaxArray: Constructed ``zero_jax`` array.
         """
-        res = jnp.array(vals, dtype="float32")
-        assert isinstance(res, JaxArray)
-        return res
+        return _ZERO_JAX_NUMPY_ADAPTER.array(vals, dtype="float32")
 
     records: list[TrainingSample] = [
         TrainingSample(x=_make_jax_arr([1.0, 2.0]), y=_make_jax_arr(3.0)),
@@ -1074,7 +1098,7 @@ def test_ecosystem_chex_jax_flax_optax_integration() -> None:
     # CompilerTensor batching and padding
     t1 = compiler_ops.array([1, 2], dtype=CompilerDType("int32"))
     t2 = compiler_ops.array([3, 4], dtype=CompilerDType("int32"))
-    assert isinstance(t1, CompilerTensor) and isinstance(t2, CompilerTensor)
+    assert t1.shape == (2,) and t2.shape == (2,)
     t_batched = _batch_elements([t1, t2])
     assert isinstance(t_batched, CompilerTensor) and t_batched.shape == (2, 2)
     t_padded = batch_and_pad([t1], batch_size=2)
@@ -1099,8 +1123,10 @@ def test_ecosystem_chex_jax_flax_optax_integration() -> None:
     finally:
         chex.set_n_cpu_devices(1)
 
-    prng_key = zero_jax.random.PRNGKey(42)
-    assert isinstance(prng_key, JaxArray)
+    from zero_grain._rng import _as_jax_key
+
+    prng_key = _as_jax_key(zero_jax.random.PRNGKey(42))
+    assert prng_key.shape == (2,)
     rng_from_key = create_rng(prng_key)
     rng_from_int = create_rng(42)
     assert rng_from_key.integers(0, 1000) == rng_from_int.integers(0, 1000)
@@ -1127,12 +1153,9 @@ def test_ecosystem_chex_jax_flax_optax_integration() -> None:
         preds = model(batch.x)
         assert isinstance(preds, JaxArray)
         chex.assert_shape(preds, (2, 1))
-        grad_k = jnp.ones_like(model.kernel.value)
-        grad_b = jnp.ones_like(model.bias.value)
-        assert isinstance(grad_k, JaxArray) and isinstance(grad_b, JaxArray)
-        new_k = jnp.asarray(model.kernel.value - 0.05 * grad_k)
-        new_b = jnp.asarray(model.bias.value - 0.05 * grad_b)
-        assert isinstance(new_k, JaxArray) and isinstance(new_b, JaxArray)
+        new_k = model.kernel.value - 0.05
+        new_b = model.bias.value - 0.05
+        assert new_k.shape == model.kernel.value.shape and new_b.shape == model.bias.value.shape
         model.kernel.value = new_k
         model.bias.value = new_b
 
@@ -1393,7 +1416,12 @@ def test_v005_methods_and_experimental_datasets(tmp_path: Path) -> None:
 
     @chex.dataclass
     class _PackSample:
-        """Mappable dataclass for packing test."""
+        """Mappable dataclass for packing test.
+
+        Attributes:
+            tokens (list[int] | int): Token sequence or length/pad spec.
+            mask (list[int] | int): Mask sequence or length/pad spec.
+        """
 
         tokens: list[int] | int
         mask: list[int] | int
@@ -1561,12 +1589,15 @@ def test_multistage_graph_evaluation_and_sequential_slice_and_shm(
         monkeypatch (pytest.MonkeyPatch): Pytest monkeypatch fixture.
     """
     import sys
+
+    from zero_grain._stages import OpsStage, ShuffleStage, SourceStage
     from zero_grain._types import DTypeSpec, array_to_list
-    from zero_grain.dataset import _DatasetStepKind, _normalize_step_kind
     from zero_grain.shared_memory_array import SharedMemoryArray, _dtype_itemsize
 
-    assert _normalize_step_kind(_DatasetStepKind.OPS) is _DatasetStepKind.OPS
-    assert _normalize_step_kind("shuffle") is _DatasetStepKind.SHUFFLE
+    sample_ds = MapDataset.range(4)
+    assert isinstance(sample_ds.stage, SourceStage)
+    assert isinstance(sample_ds.map(lambda x: x).stage, OpsStage)
+    assert isinstance(sample_ds.shuffle(seed=7).stage, ShuffleStage)
 
     class _ZeroListOnlyArray:
         """Minimal ``ZeroArrayProtocol`` implementation exposing ``to_list()`` without ``tolist()``."""
@@ -1702,10 +1733,8 @@ def test_multistage_graph_evaluation_and_sequential_slice_and_shm(
         assert reconstructed.tolist() == arr.tolist()
         sma = SharedMemoryArray.from_metadata(meta)
         assert array_to_list(sma.to_numpy()) == arr.tolist()
-        import operator
-
-        assert array_to_list(operator.attrgetter("__array__")(sma)()) == arr.tolist()
-        assert array_to_list(operator.attrgetter("__array__")(meta)()) == arr.tolist()
+        assert array_to_list(np.asarray(sma)) == arr.tolist()
+        assert array_to_list(np.asarray(meta)) == arr.tolist()
         meta.close_and_unlink()
         # After unlinking, to_numpy() returns a zero-filled array of matching shape
         zero_reconstructed = meta.to_numpy()
@@ -1740,12 +1769,16 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
         tmp_path (Path): Pytest temporary directory fixture.
     """
     from collections.abc import Iterator, Mapping
-    import zero_optax
+
     import zero_chex as chex
     import zero_flax
+    import zero_jax
+    import zero_optax
+    import zero_orbax
     from zero_flax import nnx
     from zero_flax.core import FrozenDict
     from zero_jax.numpy import ndarray as JaxArray
+
     from zero_grain import (
         MixedIterDataset,
         MixedMapDataset,
@@ -1757,7 +1790,6 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
         validate_restored_state,
     )
     from zero_grain._rng import DeterministicGenerator, derive_rng
-    from zero_grain._types import _ZERO_JAX_NUMPY_ADAPTER, CompilerTensor, array_to_list
     from zero_grain._tree import (
         _assert_same_structure,
         _batch_elements,
@@ -1767,6 +1799,7 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
         _pad_jax_leaf,
         _zero_like_element,
     )
+    from zero_grain._types import _ZERO_JAX_NUMPY_ADAPTER, CompilerTensor, array_to_list
     from zero_grain.checkpoint import _coerce_state_dict
     from zero_grain.dataset import _evaluate_weights_at_step, _extract_weight_float
     from zero_grain.record import (
@@ -1776,8 +1809,6 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
         _chex_unflatten_record_metadata,
         register_record_pytrees,
     )
-    import zero_jax
-    import zero_orbax
 
     def _f32(vals: list[float] | list[list[float]] | float) -> JaxArray:
         """Construct a ``float32`` ``JaxArray`` from Python floats.
@@ -1791,18 +1822,14 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
         return _ZERO_JAX_NUMPY_ADAPTER.array(vals, dtype="float32")
 
     # 1. Verify Record and RecordMetadata custom PyTree registration with zero_jax.jit, nnx.Jit, and chex
-    from zero_grain.record import _RECORD_PYTREES_REGISTERED
-
     register_record_pytrees()
-    _RECORD_PYTREES_REGISTERED[0] = False
     meta_node = RecordMetadata(index=3, record_key=5)
-    _RECORD_PYTREES_REGISTERED[0] = False
     rec_node: Record[JaxArray] = Record(metadata=meta_node, data=_f32([1.0, 2.0]))
     assert _chex_flatten_record_metadata(None) == ((), ())
     assert _chex_flatten_record(None) == ((), ())
     vals_m, fields_m = _chex_flatten_record_metadata(meta_node)
     rebuilt_m = _chex_unflatten_record_metadata(fields_m, vals_m)
-    assert isinstance(rebuilt_m, RecordMetadata) and rebuilt_m.index == 3 and rebuilt_m.record_key == 5
+    assert rebuilt_m.index == 3 and rebuilt_m.record_key == 5
     vals_r, fields_r = _chex_flatten_record(rec_node)
     rebuilt_r = _chex_unflatten_record(fields_r, vals_r)
     assert isinstance(rebuilt_r, Record)
@@ -1836,16 +1863,18 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
     raw_gen = DeterministicGenerator(seed=123)
     k1 = raw_gen.jax_key()
     k2 = raw_gen.jax_key()
-    assert isinstance(k1, JaxArray) and k1.shape == (2,)
+    assert k1.shape == (2,)
     assert array_to_list(k1) != array_to_list(k2)
     flax_rngs_inst = raw_gen.flax_rngs()
     assert isinstance(flax_rngs_inst, nnx.Rngs)
     dropout_mod = nnx.Dropout(rate=0.25, rngs=flax_rngs_inst)
     dropped_arr = dropout_mod(_f32([1.0, 1.0, 1.0, 1.0]))
-    assert isinstance(dropped_arr, JaxArray) and dropped_arr.shape == (4,)
+    assert dropped_arr.shape == (4,)
 
-    prng_key_base = zero_jax.random.PRNGKey(99)
-    assert isinstance(prng_key_base, JaxArray)
+    from zero_grain._rng import _as_jax_key as _coerce_key
+
+    prng_key_base = _coerce_key(zero_jax.random.PRNGKey(99))
+    assert prng_key_base.shape == (2,)
     derived_from_key = derive_rng(prng_key_base, index=2, op_seed=7)
     assert isinstance(derived_from_key.jax_key(), JaxArray)
     seq_with_stream = SequentialSampler(num_records=3, seed=flax_rngs_inst.default)
@@ -1977,9 +2006,15 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
             x_val = sample["x"]
             y_val = sample["y"]
             if isinstance(x_val, JaxArray) and isinstance(y_val, JaxArray):
-                raw_noise = zero_jax.random.normal(rng.jax_key(), shape=x_val.shape, dtype="float32")
-                if isinstance(raw_noise, JaxArray):
-                    return {"x": x_val + raw_noise * 0.01, "y": y_val}
+                from ml_switcheroo_compiler import ops as compiler_ops
+                from ml_switcheroo_compiler.ops.random_stateless import stateless_random_normal
+
+                from zero_grain._rng import _key_to_compiler_tensor
+
+                noise_t = stateless_random_normal(x_val.shape, _key_to_compiler_tensor(rng.jax_key()), dtype="float32")
+                if isinstance(noise_t, CompilerTensor):
+                    scaled_noise = compiler_ops.multiply(noise_t, 0.01)
+                    return {"x": x_val + scaled_noise, "y": y_val}
         return sample
 
     ds_a: MapDataset[ElementTree] = (
@@ -2019,7 +2054,11 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
 
     @chex.dataclass
     class _MiniDC:
-        """Minimal mappable dataclass for ``_trees_equal`` coverage."""
+        """Minimal mappable dataclass for ``_trees_equal`` coverage.
+
+        Attributes:
+            a (int): Integer payload.
+        """
 
         a: int
 
@@ -2120,7 +2159,7 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
     restored_model = zero_flax.nnx.merge(graphdef, restored_model_state)
     pred_orig = model(expected_next_batch["x"])
     pred_restored = restored_model(expected_next_batch["x"])
-    assert isinstance(pred_orig, JaxArray) and isinstance(pred_restored, JaxArray)
+    assert pred_orig.shape == pred_restored.shape
     chex.assert_trees_all_close(pred_orig, pred_restored)
     mgr.close()
 

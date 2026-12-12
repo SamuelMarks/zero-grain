@@ -3,83 +3,104 @@ repos:
     hooks:
       - id: ruff-format
         name: Ruff Format
-        entry: ruff format --check .
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec ruff format --check src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
 
       - id: ruff-check
         name: Ruff Check
-        entry: ruff check .
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec ruff check src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
 
       - id: mypy
         name: Mypy Strict Type Check
-        entry: mypy src scripts tests
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec mypy --strict src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
 
       - id: interrogate
         name: Interrogate Docstring Coverage (100%)
-        entry: interrogate -vv -f 100 src scripts tests
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec interrogate -c pyproject.toml -vv -f 100 src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
 
       - id: check-docstrings
-        name: AST Docstring Check (Args & Returns)
-        entry: python3 scripts/check_docstrings.py src scripts tests
+        name: AST Docstring Check (Module, Class, Function, Args, Returns, Raises)
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_docstrings.py src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
 
       - id: check-typing-discipline
         name: AST Typing Discipline Check
-        entry: python3 scripts/check_typing_discipline.py src scripts tests
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_typing_discipline.py src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
 
       - id: check-test-completeness
         name: Check Exported API Test Completeness
-        entry: python3 scripts/check_test_completeness.py
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_test_completeness.py'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
 
       - id: check-deps
-        name: Check Zero Runtime Dependencies (src/)
-        entry: python3 scripts/check_deps.py src
+        name: Check Used Runtime Dependencies (src/)
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_deps.py src'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
 
       - id: check-compliance
         name: Check API Snapshot Compliance
-        entry: python3 scripts/calc_compliance.py
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/calc_compliance.py'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
 
-      - id: check-v005-compliance
-        name: Check ml-ecosystem-snapshots v0.0.5 Minimum API & Plan Compliance
-        entry: python3 scripts/check_compliance.py --strict-v005
+      - id: check-v009-compliance
+        name: Check ml-ecosystem-snapshots v0.0.9 API & ProvenSnapshot Compliance
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_compliance.py --strict-v009'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
 
       - id: pytest-cov
-        name: Pytest (100% Line & Branch Coverage)
-        entry: pytest --cov=src --cov=scripts --cov-branch --cov-report=term-missing --cov-fail-under=100
+        name: Pytest (100% Function, Line & Branch Coverage)
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec pytest --cov=src --cov=scripts --cov-branch --cov-report=term-missing --cov-report=json --cov-fail-under=100'
         language: system
         types: [python]
         pass_filenames: false
+        always_run: true
+
+      - id: check-function-coverage
+        name: Check 100% Per-Function & Per-Branch Coverage
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_function_coverage.py'
+        language: system
+        types: [python]
+        pass_filenames: false
+        always_run: true
 
       - id: update-badges
         name: Update README Badges
-        entry: env PYTHONPATH=. python3 -m scripts.update_badges
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 -m scripts.update_badges'
         language: system
+        types: [python]
         pass_filenames: false
+        always_run: true

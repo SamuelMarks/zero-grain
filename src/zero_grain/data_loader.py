@@ -2,11 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
 import pickle
-from typing import Generic, Union
-from typing_extensions import TypeAlias
+from collections.abc import Callable, Iterator, Sequence
+from typing import Generic, TypeAlias, Union
+
+from ml_switcheroo_ir import Err
+
+from zero_grain._errors import (
+    CheckpointStateMismatchFault,
+    WorkerSerializationFault,
+    WorkerTerminationFault,
+)
+from zero_grain._exceptions import raise_grain_boundary, raise_grain_validation_boundary
+from zero_grain._identifiers import WorkerId, as_non_negative_int, parse_non_negative_field
 from zero_grain._types import CheckpointStateDict, ElementTree, T_co, T_in, T_out
+from zero_grain.checkpoint import (
+    CHECKPOINT_STATE_PRETTY,
+    CheckpointState,
+    checkpoint_state_to_dict,
+    validate_checkpoint_state_pure,
+)
 from zero_grain.data_sources import InMemoryDataSource, RandomAccessDataSource
 from zero_grain.operations import (
     BatchOperation,
@@ -76,7 +91,19 @@ def normalize_operation(
 
 
 class DataLoader(Generic[T_co]):
-    """Composable data loader applying a ``Sampler`` and ``operations`` over a ``data_source``."""
+    """Composable data loader applying a ``Sampler`` and ``operations`` over a ``data_source``.
+
+    Attributes:
+        data_source (RandomAccessDataSource[T_co] | Sequence[T_co]): Underlying indexable data source.
+        sampler (Sampler | Sequence[int]): Record metadata sampler.
+        operations (tuple[Operation[ElementTree, ElementTree], ...]): Normalized pipeline operations.
+        worker_count (int): Configured worker stream count.
+        worker_buffer_size (int): Per-worker prefetch buffer size.
+        shard_options (ShardOptions | None): Sharding configuration.
+        read_options (ReadOptions | None): Reader thread and prefetch options.
+        enable_profiling (bool): Whether profiling is enabled.
+        sequential_slice (bool): Whether workers read contiguous sequential slices.
+    """
 
     def __init__(
         self,
@@ -107,15 +134,11 @@ class DataLoader(Generic[T_co]):
             enable_profiling (bool): Whether profiling is enabled.
             options (DataLoaderOptions | None): Optional legacy ``DataLoaderOptions``.
             sequential_slice (bool): Whether workers read contiguous sequential slices.
-
-        Raises:
-            ValueError: If ``worker_count < 0``.
         """
         effective_workers = worker_count if worker_count is not None else 0
         if options is not None and not effective_workers:
             effective_workers = options.worker_count
-        if effective_workers < 0:
-            raise ValueError(f"worker_count must be non-negative, got {effective_workers}")
+        validated_workers = raise_grain_boundary(parse_non_negative_field("worker_count", effective_workers))
 
         effective_read_options = (
             options.read_options if (read_options is None and options is not None) else read_options
@@ -134,7 +157,7 @@ class DataLoader(Generic[T_co]):
         self.operations: tuple[Operation[ElementTree, ElementTree], ...] = tuple(
             normalize_operation(op) for op in operations
         )
-        self.worker_count = effective_workers
+        self.worker_count = int(validated_workers)
         self.worker_buffer_size = worker_buffer_size
         self.shard_options = shard_options
         self.read_options = effective_read_options
@@ -146,16 +169,20 @@ class DataLoader(Generic[T_co]):
 
         Returns:
             DataLoaderIterator[T_co]: Fresh iterator instance.
-
-        Raises:
-            ValueError: If ``worker_count > 0`` and an operation cannot be pickled.
         """
         if self.worker_count > 0:
             for op in self.operations:
                 try:
                     pickle.dumps(op)
-                except (pickle.PickleError, ValueError, TypeError, AttributeError) as exc:
-                    raise ValueError("I shall not be pickled") from exc
+                except (pickle.PickleError, ValueError, TypeError, AttributeError):
+                    return raise_grain_boundary(
+                        Err(
+                            WorkerSerializationFault(
+                                operation_repr=repr(op),
+                                reason="I shall not be pickled",
+                            )
+                        )
+                    )
         return DataLoaderIterator(self)
 
 
@@ -198,7 +225,17 @@ class _LazySamplerSequence:
 
 
 class _WorkerStream:
-    """Internal per-worker pipeline execution stream tracking consumed sampler positions."""
+    """Internal per-worker pipeline execution stream tracking consumed sampler positions.
+
+    Attributes:
+        worker_idx (int): Worker index in ``[0, worker_total)``.
+        worker_total (int): Total number of worker streams.
+        data_source (RandomAccessDataSource[ElementTree] | Sequence[ElementTree]): Backing data source.
+        sampler_records (Sequence[RecordMetadata] | _LazySamplerSequence): Sampler metadata sequence.
+        operations (Sequence[Operation[ElementTree, ElementTree]]): Pipeline operations.
+        last_seen_index (int): Most recent sampler index consumed by this worker.
+        sequential_slice (bool): Whether contiguous sequential slicing is enabled.
+    """
 
     def __init__(
         self,
@@ -216,7 +253,7 @@ class _WorkerStream:
             worker_idx (int): Worker index in ``[0, worker_total)``.
             worker_total (int): Total number of worker streams.
             data_source (RandomAccessDataSource[ElementTree] | Sequence[ElementTree]): Backing data source.
-            sampler_records (Sequence[RecordMetadata]): Full sequence of sampler metadata items.
+            sampler_records (Sequence[RecordMetadata] | _LazySamplerSequence): Full sequence of sampler metadata items.
             operations (Sequence[Operation[ElementTree, ElementTree]]): Normalized pipeline operations.
             initial_last_seen (int): Initial ``last_seen_indices`` value for this worker.
             sequential_slice (bool): Whether this worker reads a contiguous slice of ``sampler_records``.
@@ -291,21 +328,26 @@ class _WorkerStream:
 
         Returns:
             ElementTree: Next transformed element from this worker.
-
-        Raises:
-            StopIteration: When this worker stream is exhausted.
-            RuntimeError: If a transform raises ``SystemExit`` when ``worker_total > 0``.
         """
         try:
             rec = next(self._iter)
         except SystemExit as exc:
-            raise RuntimeError(f"Worker was terminated unexpectedly with exit code {exc.code}") from exc
+            exit_code: int | str | None = exc.code
+            return raise_grain_boundary(Err(WorkerTerminationFault(exit_code=exit_code)))
         self._emitted_count += 1
         return rec.data
 
 
 class DataLoaderIterator(Generic[T_co]):
-    """Stateful, checkpointable iterator over a ``DataLoader``."""
+    """Stateful, checkpointable iterator over a ``DataLoader``.
+
+    Attributes:
+        data_loader (DataLoader[T_co]): Parent ``DataLoader`` instance.
+        validate_state (bool): Whether restored checkpoint states are validated against configuration.
+        worker_count (int): Configured worker count.
+        sampler (Sampler | Sequence[int]): Active sampler.
+        data_source (RandomAccessDataSource[T_co] | Sequence[T_co]): Backing data source.
+    """
 
     def __init__(
         self,
@@ -429,54 +471,73 @@ class DataLoaderIterator(Generic[T_co]):
         """Start background prefetching (no-op in synchronous execution mode)."""
         self._prefetch_started = True
 
+    def _capture_checkpoint_state(self) -> CheckpointState:
+        """Capture the current iterator checkpoint state as a frozen ``CheckpointState`` ADT.
+
+        Returns:
+            CheckpointState: Frozen algebraic checkpoint state.
+        """
+        has_flatmap = any(isinstance(op, FlatMapOperation) for op in self.data_loader.operations)
+        defaults = self._default_last_seen_indices()
+        pairs: list[tuple[WorkerId, int]] = []
+        for w_idx, worker in enumerate(self._workers):
+            if has_flatmap:
+                seen_val = worker._emitted_count - 1 if worker._emitted_count > 0 else defaults.get(str(w_idx), -1)
+            else:
+                seen_val = worker.last_seen_index
+            pairs.append((WorkerId(as_non_negative_int(w_idx)), seen_val))
+        return CheckpointState(
+            version=as_non_negative_int(2),
+            last_seen_indices=tuple(pairs),
+            last_worker_index=self._last_worker_index,
+            worker_count=as_non_negative_int(self.worker_count),
+            sampler_repr=repr(self.sampler),
+            data_source_repr=repr(self.data_source),
+        )
+
     def get_state(self) -> CheckpointStateDict:
         """Capture the current iterator checkpoint state.
 
         Returns:
             CheckpointStateDict: Dictionary suitable for ``set_state`` restoration.
         """
-        has_flatmap = any(isinstance(op, FlatMapOperation) for op in self.data_loader.operations)
-        defaults = self._default_last_seen_indices()
-        if has_flatmap:
-            indices: dict[str, int] = {
-                str(w_idx): (worker._emitted_count - 1 if worker._emitted_count > 0 else defaults.get(str(w_idx), -1))
-                for w_idx, worker in enumerate(self._workers)
-            }
-        else:
-            indices = {str(w_idx): worker.last_seen_index for w_idx, worker in enumerate(self._workers)}
-        return {
-            "version": 2,
-            "last_seen_indices": indices,
-            "last_worker_index": self._last_worker_index,
-            "worker_count": self.worker_count,
-            "sampler": repr(self.sampler),
-            "data_source": repr(self.data_source),
-        }
+        return checkpoint_state_to_dict(self._capture_checkpoint_state())
 
     def _validate_checkpoint_state(self, state: CheckpointStateDict) -> None:
         """Validate ``state`` against this iterator's configuration when ``validate_state`` is True.
 
         Args:
             state (CheckpointStateDict): State dictionary to validate.
-
-        Raises:
-            ValueError: If ``worker_count``, ``sampler``, or ``data_source`` in ``state`` mismatches.
         """
         if not self.validate_state:
             return
-        if "worker_count" in state and state["worker_count"] != self.worker_count:
-            raise ValueError(
-                f"Checkpoint worker_count {state['worker_count']} does not match "
-                f"DataLoader worker_count {self.worker_count}"
+        expected = self._capture_checkpoint_state()
+        raw_wc = state.get("worker_count", self.worker_count)
+        if raw_wc < 0:
+            raise_grain_boundary(
+                Err(
+                    CheckpointStateMismatchFault(
+                        field_name="worker_count",
+                        expected=self.worker_count,
+                        actual=raw_wc,
+                        message=(
+                            f"Checkpoint worker_count {raw_wc} does not match "
+                            f"DataLoader worker_count {self.worker_count}"
+                        ),
+                    )
+                )
             )
-        state_sampler = state.get("sampler")
-        if state_sampler and state_sampler != repr(self.sampler):
-            raise ValueError(f"Checkpoint sampler {state_sampler} does not match DataLoader sampler {self.sampler!r}")
-        state_source = state.get("data_source")
-        if state_source and state_source != repr(self.data_source):
-            raise ValueError(
-                f"Checkpoint data_source {state_source} does not match DataLoader data_source {self.data_source!r}"
-            )
+        candidate = CheckpointState(
+            version=as_non_negative_int(state.get("version", 2)),
+            last_seen_indices=(),
+            last_worker_index=state.get("last_worker_index", -1),
+            worker_count=as_non_negative_int(raw_wc),
+            sampler_repr=state.get("sampler", ""),
+            data_source_repr=state.get("data_source", ""),
+        )
+        raise_grain_validation_boundary(
+            validate_checkpoint_state_pure(candidate, expected, check_worker_count="worker_count" in state)
+        )
 
     def set_state(self, state: CheckpointStateDict) -> None:
         """Restore the iterator to a previously captured checkpoint ``state``.
@@ -530,24 +591,7 @@ class DataLoaderIterator(Generic[T_co]):
         Returns:
             str: Multi-line JSON-formatted iterator state string.
         """
-        state = self.get_state()
-        indices = state.get("last_seen_indices", {})
-        items = list(indices.items())
-        lines = [
-            "PyGrainDatasetIterator(state={",
-            '    "version": 2,',
-            '    "last_seen_indices": {',
-        ]
-        for idx, (k, v) in enumerate(items):
-            comma = "," if idx < len(items) - 1 else ""
-            lines.append(f'        "{k}": {v}{comma}')
-        lines.append("    },")
-        lines.append(f'    "last_worker_index": {state.get("last_worker_index", -1)},')
-        lines.append(f'    "worker_count": {state.get("worker_count", 0)},')
-        lines.append(f'    "sampler": "{state.get("sampler", "")}",')
-        lines.append(f'    "data_source": "{state.get("data_source", "")}"')
-        lines.append("})")
-        return chr(10).join(lines)
+        return CHECKPOINT_STATE_PRETTY.render(self._capture_checkpoint_state())
 
 
 PyGrainDatasetIterator = DataLoaderIterator

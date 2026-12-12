@@ -1,8 +1,42 @@
-"""PyTree traversal, structure validation, batching, and padding utilities."""
+"""PyTree traversal, Foldable/Traversable witnesses, batching, and padding utilities for zero-grain."""
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Mapping, Sequence
+
+import zero_chex
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.tree_util import (
+    BOOL_ALL_MONOID,
+    TREE_DEF_EQ,
+    TREE_DEF_HASH,
+    TREE_DEF_PRETTY,
+    TreeDef,
+    tree_fold_map,
+    tree_structure,
+    tree_traverse_result,
+    tree_traverse_validation,
+)
+from ml_switcheroo_compiler.tree_util import PyTree as CompilerPyTree
+from ml_switcheroo_ir import (
+    Err,
+    NonEmpty,
+    Ok,
+    Result,
+    Validation,
+    nonempty_semigroup,
+)
+from zero_chex.types import ZeroArray
+from zero_flax.core import FrozenEntry
+from zero_flax.nnx.state import StateEntry
+
+from zero_grain._errors import (
+    BatchStructureMismatchFault,
+    GrainDomainError,
+    InhomogeneousBatchShapeFault,
+)
+from zero_grain._exceptions import raise_grain_boundary
 from zero_grain._types import (
     _ZERO_JAX_NUMPY_ADAPTER,
     ArrayConvertibleProtocol,
@@ -29,9 +63,84 @@ from zero_grain._types import (
     is_namedtuple_instance,
     is_ndarray_instance,
 )
-from zero_flax.core import FrozenEntry
-from zero_flax.nnx.state import StateEntry
-import zero_jax
+
+
+def describe_compiler_tree_def(tree: CompilerPyTree) -> tuple[TreeDef, str, int]:
+    """Compute the ``TreeDef``, rendered representation, and structural hash for ``tree``.
+
+    Exercises ``TREE_DEF_PRETTY`` and ``TREE_DEF_HASH`` from ``ml_switcheroo_compiler.tree_util``.
+
+    Args:
+        tree (CompilerPyTree): Compiler-compatible PyTree structure.
+
+    Returns:
+        tuple[TreeDef, str, int]: ``(tree_def, pretty_str, hash_int)``.
+    """
+    t_def = tree_structure(tree)
+    return t_def, TREE_DEF_PRETTY.render(t_def), TREE_DEF_HASH.hash_value(t_def)
+
+
+def compiler_trees_same_structure(lhs: CompilerPyTree, rhs: CompilerPyTree) -> bool:
+    """Compare the structural ``TreeDef`` of two compiler PyTrees using ``TREE_DEF_EQ``.
+
+    Args:
+        lhs (CompilerPyTree): Left PyTree.
+        rhs (CompilerPyTree): Right PyTree.
+
+    Returns:
+        bool: True when both trees share an identical ``TreeDef``.
+    """
+    return TREE_DEF_EQ.eq(tree_structure(lhs), tree_structure(rhs))
+
+
+def compiler_tree_all_leaves(
+    predicate: Callable[[OpValue], bool],
+    tree: CompilerPyTree,
+) -> bool:
+    """Fold ``predicate`` across all leaves of ``tree`` using ``BOOL_ALL_MONOID`` and ``tree_fold_map``.
+
+    Args:
+        predicate (Callable[[OpValue], bool]): Boolean leaf predicate.
+        tree (CompilerPyTree): Compiler-compatible PyTree structure.
+
+    Returns:
+        bool: True if ``predicate`` holds for every leaf (and True for an empty tree).
+    """
+    return tree_fold_map(BOOL_ALL_MONOID, predicate, tree)
+
+
+def traverse_compiler_tree_result(
+    fn: Callable[[OpValue], Result[GrainDomainError, OpValue]],
+    tree: CompilerPyTree,
+) -> Result[GrainDomainError, CompilerPyTree]:
+    """Traverse ``tree`` monadically with ``fn`` via ``ml_switcheroo_compiler.tree_util.tree_traverse_result``.
+
+    Args:
+        fn (Callable[[OpValue], Result[GrainDomainError, OpValue]]): Fallible leaf transformation.
+        tree (CompilerPyTree): Compiler-compatible PyTree structure.
+
+    Returns:
+        Result[GrainDomainError, CompilerPyTree]: Reconstructed PyTree or first ``Err``.
+    """
+    return tree_traverse_result(fn, tree)
+
+
+def traverse_compiler_tree_validation(
+    fn: Callable[[OpValue], Validation[NonEmpty[GrainDomainError], OpValue]],
+    tree: CompilerPyTree,
+) -> Validation[NonEmpty[GrainDomainError], CompilerPyTree]:
+    """Traverse ``tree`` applicatively with ``fn``, accumulating all ``GrainDomainError`` leaf failures.
+
+    Args:
+        fn (Callable[[OpValue], Validation[NonEmpty[GrainDomainError], OpValue]]):
+            Applicative leaf validator/transformer.
+        tree (CompilerPyTree): Compiler-compatible PyTree structure.
+
+    Returns:
+        Validation[NonEmpty[GrainDomainError], CompilerPyTree]:
+            ``Valid`` reconstructed tree or ``Invalid`` accumulating all leaf errors via ``NonEmpty``.
+    """
+    return tree_traverse_validation(nonempty_semigroup(), fn, tree)
 
 
 def _build_flax_state(d: Mapping[str, ElementTree]) -> ElementTree:
@@ -84,7 +193,7 @@ def _reconstruct_mappable_dataclass(
         ElementTree: Reconstructed ``MappableDataclassProtocol`` instance.
     """
     cls = type(instance)
-    return cls(**dict(zip(field_names, field_values)))
+    return cls(**dict(zip(field_names, field_values, strict=False)))
 
 
 def _assert_same_structure(batch: Sequence[ElementTree]) -> None:
@@ -92,18 +201,83 @@ def _assert_same_structure(batch: Sequence[ElementTree]) -> None:
 
     Args:
         batch (Sequence[ElementTree]): Sequence of elements to validate.
-
-    Raises:
-        TypeError: If any element in ``batch`` has a mismatched PyTree structure.
     """
     mappable_items: list[dict[str, int]] = [
         {name: 0 for name in x.chex_mappable_fields()} for x in batch if is_mappable_dataclass_instance(x)
     ]
     if len(mappable_items) > 1:
-        import zero_optax as _zero_optax  # noqa: F401
-        import zero_chex
-
         zero_chex.assert_trees_all_equal_structs(*mappable_items, exception_type=TypeError)
+
+
+def convert_leaf_batch_result(
+    batch: Sequence[ElementTree],
+    *,
+    as_jax_array: bool = False,
+) -> Result[GrainDomainError, ElementTree]:
+    """Stack a homogeneous sequence of leaf values purely into ``Result[GrainDomainError, ElementTree]``.
+
+    Args:
+        batch (Sequence[ElementTree]): Non-empty sequence of leaf elements to stack.
+        as_jax_array (bool): Whether to stack leaves directly into a ``zero_jax.numpy.ndarray``.
+
+    Returns:
+        Result[GrainDomainError, ElementTree]: ``Ok`` stacked tensor/list or ``Err(InhomogeneousBatchShapeFault)``.
+    """
+    first = batch[0]
+    if isinstance(first, JaxArray) or as_jax_array:
+        jax_items: list[JaxArray] = []
+        for item in batch:
+            if isinstance(item, JaxArray):
+                jax_items.append(item)
+            elif isinstance(item, (int, float, bool)) or is_ndarray_instance(item):
+                jax_items.append(_ZERO_JAX_NUMPY_ADAPTER.asarray(item))
+            else:
+                return Ok(list(batch))
+        first_shape = jax_items[0].shape
+        rank = len(first_shape)
+        if rank > 0:
+            for arr in jax_items:
+                if len(arr.shape) != rank or arr.shape != first_shape:
+                    return Err(
+                        InhomogeneousBatchShapeFault(
+                            expected_shape=first_shape,
+                            actual_shape=arr.shape,
+                        )
+                    )
+            zero_chex.assert_equal_shape_prefix(jax_items, rank, exception_type=ValueError)
+        stacked_jax: JaxArray = _ZERO_JAX_NUMPY_ADAPTER.stack(jax_items, axis=0)
+        zero_chex.assert_axis_dimension(stacked_jax, 0, len(batch), exception_type=ValueError)
+        return Ok(stacked_jax)
+    if isinstance(first, CompilerTensor):
+        tensors = [item for item in batch if isinstance(item, CompilerTensor)]
+        dt_str = dtype_name(first.dtype)
+        target_dt = CompilerDType(dt_str)
+        sub_shapes = tuple(d if isinstance(d, int) else int(str(d)) for d in first.shape)
+        stacked_shape = (len(tensors), *sub_shapes)
+        jax_wrappers: list[ElementTree] = [JaxArray(t) for t in tensors]
+        nested_payload, _, _ = _infer_nested_list_and_shape(jax_wrappers)
+        return Ok(CompilerTensor(nested_payload, CompilerTensorConfig(stacked_shape, target_dt, CompilerDevice("cpu"))))
+    if isinstance(first, ZeroArrayProtocol):
+        flat_data: list[int | float | complex | bool] = [
+            val for item in batch if isinstance(item, ZeroArrayProtocol) for val in item.to_list()
+        ]
+        res_zero: ZeroArrayProtocol = ZeroArray(
+            flat_data,
+            shape=(len(batch), *first.shape),
+            dtype=dtype_name(first.dtype),
+        )
+        zero_chex.assert_axis_dimension(res_zero, 0, len(batch), exception_type=ValueError)
+        return Ok(res_zero)
+    np_mod = get_numpy_module()
+    if np_mod is not None:
+        try:
+            converted_batch = [
+                item.to_numpy() if isinstance(item, ArrayConvertibleProtocol) else item for item in batch
+            ]
+            return Ok(np_mod.array(converted_batch))
+        except (ValueError, TypeError):
+            return Ok(list(batch))
+    return Ok(list(batch))
 
 
 def _convert_leaf_batch(
@@ -120,59 +294,174 @@ def _convert_leaf_batch(
     Returns:
         ElementTree: Stacked ``zero_jax``/NumPy/CompilerTensor/ZeroArray or list.
     """
-    import zero_optax as _zero_optax  # noqa: F401
-    import zero_chex
+    return raise_grain_boundary(convert_leaf_batch_result(batch, as_jax_array=as_jax_array))
 
-    first = batch[0]
-    if isinstance(first, JaxArray) or as_jax_array:
-        jax_items: list[JaxArray] = []
-        for item in batch:
-            if isinstance(item, JaxArray):
-                jax_items.append(item)
-            elif isinstance(item, (int, float, bool)) or is_ndarray_instance(item):
-                jax_items.append(_ZERO_JAX_NUMPY_ADAPTER.asarray(item))
-            else:
-                return list(batch)
-        rank = len(jax_items[0].shape)
-        if rank > 0:
-            if any(len(arr.shape) != rank or arr.shape != jax_items[0].shape for arr in jax_items):
-                raise ValueError("inhomogeneous leaf shapes in batch")
-            zero_chex.assert_equal_shape_prefix(jax_items, rank, exception_type=ValueError)
-        stacked_jax: JaxArray = _ZERO_JAX_NUMPY_ADAPTER.stack(jax_items, axis=0)
-        zero_chex.assert_axis_dimension(stacked_jax, 0, len(batch), exception_type=ValueError)
-        return stacked_jax
-    if isinstance(first, CompilerTensor):
-        tensors = [item for item in batch if isinstance(item, CompilerTensor)]
-        dt_str = dtype_name(first.dtype)
-        target_dt = CompilerDType(dt_str)
-        sub_shapes = tuple(int(d) for d in first.shape)
-        stacked_shape = (len(tensors), *sub_shapes)
-        jax_wrappers: list[ElementTree] = [JaxArray(t) for t in tensors]
-        nested_payload, _, _ = _infer_nested_list_and_shape(jax_wrappers)
-        return CompilerTensor(nested_payload, CompilerTensorConfig(stacked_shape, target_dt, CompilerDevice("cpu")))
-    if isinstance(first, ZeroArrayProtocol):
-        from zero_chex.types import ZeroArray
 
-        flat_data: list[int | float | complex | bool] = [
-            val for item in batch if isinstance(item, ZeroArrayProtocol) for val in item.to_list()
-        ]
-        res_zero: ZeroArrayProtocol = ZeroArray(
-            flat_data,
-            shape=(len(batch), *first.shape),
-            dtype=dtype_name(first.dtype),
+def _mismatch_err(
+    first: ElementTree,
+    positions: Sequence[int],
+    values: Sequence[ElementTree],
+) -> Err[GrainDomainError]:
+    """Build a structured ``Err(BatchStructureMismatchFault)`` for mismatched PyTree records.
+
+    Args:
+        first (ElementTree): Element at batch position 0.
+        positions (Sequence[int]): Mismatched batch positions.
+        values (Sequence[ElementTree]): Mismatched elements.
+
+    Returns:
+        Err[GrainDomainError]: Structured batch structure mismatch error.
+    """
+    return Err(
+        BatchStructureMismatchFault(
+            first_repr=str(first),
+            mismatched_positions=tuple(positions),
+            mismatched_reprs=tuple(repr(v) for v in values),
         )
-        zero_chex.assert_axis_dimension(res_zero, 0, len(batch), exception_type=ValueError)
-        return res_zero
-    np_mod = get_numpy_module()
-    if np_mod is not None:
-        try:
-            converted_batch = [
-                item.to_numpy() if isinstance(item, ArrayConvertibleProtocol) else item for item in batch
+    )
+
+
+def collate_elements_result(
+    batch: Sequence[ElementTree],
+    *,
+    as_jax_array: bool = False,
+) -> Result[GrainDomainError, ElementTree]:
+    """Purely collate a sequence of structured elements into ``Result[GrainDomainError, ElementTree]``.
+
+    Args:
+        batch (Sequence[ElementTree]): Sequence of elements expected to share identical PyTree structure.
+        as_jax_array (bool): Whether to emit ``zero_jax.numpy.ndarray`` leaf arrays.
+
+    Returns:
+        Result[GrainDomainError, ElementTree]: ``Ok`` batched PyTree or ``Err(GrainDomainError)``.
+    """
+    if not batch:
+        return Ok(list(batch))
+    first = batch[0]
+    if isinstance(first, FlaxVariable):
+        var_cls = type(first)
+        mismatched_var_pos: list[int] = [
+            idx for idx, item in enumerate(batch) if not isinstance(item, FlaxVariable) or type(item) is not var_cls
+        ]
+        if mismatched_var_pos:
+            return _mismatch_err(first, mismatched_var_pos, [batch[idx] for idx in mismatched_var_pos])
+        var_values: list[ElementTree] = [item.value for item in batch if isinstance(item, FlaxVariable)]
+        inner_res = collate_elements_result(var_values, as_jax_array=as_jax_array)
+        if isinstance(inner_res, Err):
+            return inner_res
+        batched_var_val = inner_res.value
+        if isinstance(batched_var_val, JaxArray):
+            return Ok(first.replace(value=batched_var_val))
+        return Ok(first.replace(value=_ZERO_JAX_NUMPY_ADAPTER.asarray(batched_var_val)))
+
+    if is_mappable_dataclass_instance(first):
+        field_names = first.chex_mappable_fields()
+        first_cls = type(first)
+        mismatched_dc_pos: list[int] = []
+        mismatched_dc_vals: list[ElementTree] = []
+        for idx, item in enumerate(batch):
+            if (
+                not is_mappable_dataclass_instance(item)
+                or type(item) is not first_cls
+                or item.chex_mappable_fields() != field_names
+            ):
+                mismatched_dc_pos.append(idx)
+                mismatched_dc_vals.append(item)
+        if mismatched_dc_pos:
+            return _mismatch_err(first, mismatched_dc_pos, mismatched_dc_vals)
+        _assert_same_structure(batch)
+        batched_dc_values: list[ElementTree] = []
+        for field_idx, _ in enumerate(field_names):
+            col_vals: list[ElementTree] = [
+                item.chex_field_values()[field_idx] for item in batch if is_mappable_dataclass_instance(item)
             ]
-            return np_mod.array(converted_batch)
-        except (ValueError, TypeError):
-            return list(batch)
-    return list(batch)
+            col_res = collate_elements_result(col_vals, as_jax_array=as_jax_array)
+            if isinstance(col_res, Err):
+                return col_res
+            batched_dc_values.append(col_res.value)
+        return Ok(_reconstruct_mappable_dataclass(first, field_names, tuple(batched_dc_values)))
+
+    if is_dataclass_instance(first):
+        dc_cls = type(first)
+        mismatched_std_dc_pos: list[int] = [idx for idx, item in enumerate(batch) if type(item) is not dc_cls]
+        if mismatched_std_dc_pos:
+            return _mismatch_err(first, mismatched_std_dc_pos, [batch[idx] for idx in mismatched_std_dc_pos])
+        return convert_leaf_batch_result(batch, as_jax_array=as_jax_array)
+
+    if isinstance(first, Mapping):
+        first_keys = set(first.keys())
+        mismatched_positions: list[int] = []
+        mismatched_values: list[ElementTree] = []
+        for idx, item in enumerate(batch):
+            if not isinstance(item, Mapping) or set(item.keys()) != first_keys:
+                mismatched_positions.append(idx)
+                mismatched_values.append(item)
+        if mismatched_positions:
+            return _mismatch_err(first, mismatched_positions, mismatched_values)
+        result_dict: dict[str, ElementTree] = {}
+        for key in first:
+            sub_batch: list[ElementTree] = [item[key] for item in batch if isinstance(item, Mapping)]
+            sub_res = collate_elements_result(sub_batch, as_jax_array=as_jax_array)
+            if isinstance(sub_res, Err):
+                return sub_res
+            result_dict[key] = sub_res.value
+        if isinstance(first, FlaxState):
+            return Ok(_build_flax_state(result_dict))
+        if isinstance(first, FrozenDict):
+            return Ok(_build_frozen_dict(result_dict))
+        return Ok(result_dict)
+
+    if is_namedtuple_instance(first):
+        tuple_cls = type(first)
+        first_fields = first._fields
+        mismatched_nt_pos: list[int] = []
+        mismatched_nt_vals: list[ElementTree] = []
+        valid_nt_rows: list[dict[str, ElementTree]] = []
+        for idx, item in enumerate(batch):
+            if not is_namedtuple_instance(item) or type(item) is not tuple_cls or item._fields != first_fields:
+                mismatched_nt_pos.append(idx)
+                mismatched_nt_vals.append(item)
+            else:
+                valid_nt_rows.append(item._asdict())
+        if mismatched_nt_pos:
+            return _mismatch_err(first, mismatched_nt_pos, mismatched_nt_vals)
+        batched_fields: list[ElementTree] = []
+        for field_name in first_fields:
+            col: list[ElementTree] = [row[field_name] for row in valid_nt_rows]
+            col_nt_res = collate_elements_result(col, as_jax_array=as_jax_array)
+            if isinstance(col_nt_res, Err):
+                return col_nt_res
+            batched_fields.append(col_nt_res.value)
+        return Ok(first._make(batched_fields))
+
+    if isinstance(first, (tuple, list)):
+        first_len = len(first)
+        bad_positions: list[int] = []
+        bad_items: list[ElementTree] = []
+        for idx, item in enumerate(batch):
+            if not isinstance(item, (tuple, list)) or len(item) != first_len:
+                bad_positions.append(idx)
+                bad_items.append(item)
+        if bad_positions:
+            return _mismatch_err(first, bad_positions, bad_items)
+        batched_seq: list[ElementTree] = []
+        for pos in range(first_len):
+            pos_items = [item[pos] for item in batch if isinstance(item, (tuple, list))]
+            pos_res = collate_elements_result(pos_items, as_jax_array=as_jax_array)
+            if isinstance(pos_res, Err):
+                return pos_res
+            batched_seq.append(pos_res.value)
+        batched_tuple = tuple(batched_seq)
+        if isinstance(first, list):
+            if as_jax_array:
+                return Ok(_ZERO_JAX_NUMPY_ADAPTER.asarray(list(batched_tuple)))
+            np_mod = get_numpy_module()
+            if np_mod is not None:
+                return Ok(np_mod.array(batched_tuple))
+            return Ok(list(batched_tuple))
+        return Ok(batched_tuple)
+
+    return convert_leaf_batch_result(batch, as_jax_array=as_jax_array)
 
 
 def _batch_elements(
@@ -194,150 +483,8 @@ def _batch_elements(
 
     Returns:
         ElementTree: Batched PyTree with leaves stacked along the leading dimension.
-
-    Raises:
-        TypeError: If elements in ``batch`` have mismatched dictionary keys or sequence lengths.
     """
-    if not batch:
-        return list(batch)
-    first = batch[0]
-    if isinstance(first, FlaxVariable):
-        var_cls = type(first)
-        mismatched_var_pos: list[int] = [
-            idx for idx, item in enumerate(batch) if not isinstance(item, FlaxVariable) or type(item) is not var_cls
-        ]
-        if mismatched_var_pos:
-            mismatched_var_vals: list[ElementTree] = [batch[idx] for idx in mismatched_var_pos]
-            raise TypeError(
-                f"Record structures do not match. Record at position 0 has "
-                f"structure {first}, while records at positions {mismatched_var_pos} "
-                f"have structures {mismatched_var_vals}."
-            )
-        var_values: list[ElementTree] = [item.value for item in batch if isinstance(item, FlaxVariable)]
-        batched_var_val = _batch_elements(var_values, as_jax_array=as_jax_array)
-        if isinstance(batched_var_val, JaxArray):
-            return first.replace(value=batched_var_val)
-        return first.replace(value=_ZERO_JAX_NUMPY_ADAPTER.asarray(batched_var_val))
-
-    if is_mappable_dataclass_instance(first):
-        field_names = first.chex_mappable_fields()
-        first_cls = type(first)
-        mismatched_dc_pos: list[int] = []
-        mismatched_dc_vals: list[ElementTree] = []
-        for idx, item in enumerate(batch):
-            if (
-                not is_mappable_dataclass_instance(item)
-                or type(item) is not first_cls
-                or item.chex_mappable_fields() != field_names
-            ):
-                mismatched_dc_pos.append(idx)
-                mismatched_dc_vals.append(item)
-        if mismatched_dc_pos:
-            raise TypeError(
-                f"Record structures do not match. Record at position 0 has "
-                f"structure {first}, while records at positions {mismatched_dc_pos} "
-                f"have structures {mismatched_dc_vals}."
-            )
-        _assert_same_structure(batch)
-        batched_dc_values: list[ElementTree] = []
-        for field_idx, _ in enumerate(field_names):
-            col_vals: list[ElementTree] = [
-                item.chex_field_values()[field_idx] for item in batch if is_mappable_dataclass_instance(item)
-            ]
-            batched_dc_values.append(_batch_elements(col_vals, as_jax_array=as_jax_array))
-        return _reconstruct_mappable_dataclass(first, field_names, tuple(batched_dc_values))
-
-    if is_dataclass_instance(first):
-        dc_cls = type(first)
-        mismatched_std_dc_pos: list[int] = [idx for idx, item in enumerate(batch) if type(item) is not dc_cls]
-        if mismatched_std_dc_pos:
-            mismatched_std_dc_vals: list[ElementTree] = [batch[idx] for idx in mismatched_std_dc_pos]
-            raise TypeError(
-                f"Record structures do not match. Record at position 0 has "
-                f"structure {first}, while records at positions {mismatched_std_dc_pos} "
-                f"have structures {mismatched_std_dc_vals}."
-            )
-        return _convert_leaf_batch(batch, as_jax_array=as_jax_array)
-
-    if isinstance(first, Mapping):
-        first_keys = set(first.keys())
-        mismatched_positions: list[int] = []
-        mismatched_values: list[ElementTree] = []
-        for idx, item in enumerate(batch):
-            if not isinstance(item, Mapping) or set(item.keys()) != first_keys:
-                mismatched_positions.append(idx)
-                mismatched_values.append(item)
-        if mismatched_positions:
-            raise TypeError(
-                f"Record structures do not match. Record at position 0 has "
-                f"structure {first}, while records at positions {mismatched_positions} "
-                f"have structures {mismatched_values}."
-            )
-        result_dict: dict[str, ElementTree] = {}
-        for key in first:
-            sub_batch: list[ElementTree] = [item[key] for item in batch if isinstance(item, Mapping)]
-            result_dict[key] = _batch_elements(sub_batch, as_jax_array=as_jax_array)
-        if isinstance(first, FlaxState):
-            return _build_flax_state(result_dict)
-        if isinstance(first, FrozenDict):
-            return _build_frozen_dict(result_dict)
-        return result_dict
-
-    if is_namedtuple_instance(first):
-        tuple_cls = type(first)
-        field_count = len(first)
-        first_fields = first._fields
-        mismatched_nt_pos: list[int] = []
-        mismatched_nt_vals: list[ElementTree] = []
-        for idx, item in enumerate(batch):
-            if (
-                not is_namedtuple_instance(item)
-                or type(item) is not tuple_cls
-                or item._fields != first_fields
-                or len(item) != field_count
-            ):
-                mismatched_nt_pos.append(idx)
-                mismatched_nt_vals.append(item)
-        if mismatched_nt_pos:
-            raise TypeError(
-                f"Record structures do not match. Record at position 0 has "
-                f"structure {first}, while records at positions {mismatched_nt_pos} "
-                f"have structures {mismatched_nt_vals}."
-            )
-        batched_fields: list[ElementTree] = []
-        for field_idx in range(field_count):
-            col: list[ElementTree] = [item[field_idx] for item in batch if isinstance(item, tuple)]
-            batched_fields.append(_batch_elements(col, as_jax_array=as_jax_array))
-        return tuple_cls(*batched_fields)
-
-    if isinstance(first, (tuple, list)):
-        first_len = len(first)
-        bad_positions: list[int] = []
-        bad_items: list[ElementTree] = []
-        for idx, item in enumerate(batch):
-            if not isinstance(item, (tuple, list)) or len(item) != first_len:
-                bad_positions.append(idx)
-                bad_items.append(item)
-        if bad_positions:
-            raise TypeError(
-                f"Record structures do not match. Record at position 0 has "
-                f"structure {first}, while records at positions {bad_positions} "
-                f"have structures {bad_items}."
-            )
-        batched_tuple = tuple(
-            _batch_elements([item[pos] for item in batch if isinstance(item, (tuple, list))], as_jax_array=as_jax_array)
-            for pos in range(first_len)
-        )
-        if isinstance(first, list):
-            if as_jax_array:
-                return _ZERO_JAX_NUMPY_ADAPTER.asarray(list(batched_tuple))
-            np_mod = get_numpy_module()
-            if np_mod is not None:
-                return np_mod.array(batched_tuple)
-            return list(batched_tuple)
-        return batched_tuple
-
-    return _convert_leaf_batch(batch, as_jax_array=as_jax_array)
+    return raise_grain_boundary(collate_elements_result(batch, as_jax_array=as_jax_array))
 
 
 def _zero_like_element(element: ElementTree, pad_value: ScalarElement = 0) -> ElementTree:
@@ -367,8 +514,7 @@ def _zero_like_element(element: ElementTree, pad_value: ScalarElement = 0) -> El
             return _build_frozen_dict(zero_dict)
         return zero_dict
     if is_namedtuple_instance(element):
-        tuple_cls = type(element)
-        return tuple_cls(*(_zero_like_element(element[i], pad_value) for i in range(len(element))))
+        return element._make(_zero_like_element(v, pad_value) for v in element._asdict().values())
     if isinstance(element, tuple):
         return tuple(_zero_like_element(v, pad_value) for v in element)
     if isinstance(element, list):
@@ -379,13 +525,11 @@ def _zero_like_element(element: ElementTree, pad_value: ScalarElement = 0) -> El
     if isinstance(element, CompilerTensor):
         dt_str = dtype_name(element.dtype)
         target_dt = CompilerDType(dt_str)
-        tensor_shape = tuple(int(d) for d in element.shape)
+        tensor_shape = tuple(d if isinstance(d, int) else int(str(d)) for d in element.shape)
         zero_scalar: int | float | bool = False if dt_str == "bool" else (0 if "int" in dt_str else 0.0)
         zeros_payload = _make_zero_nested_list(tensor_shape, zero_scalar)
         return CompilerTensor(zeros_payload, CompilerTensorConfig(tensor_shape, target_dt, CompilerDevice("cpu")))
     if isinstance(element, ZeroArrayProtocol):
-        from zero_chex.types import ZeroArray
-
         zero_arr: ZeroArrayProtocol = ZeroArray.zeros(
             element.shape,
             dtype=dtype_name(element.dtype),
@@ -421,15 +565,51 @@ def _pad_jax_leaf(leaf: ElementTree, pad_len: int, batch_size: int, pad_value: S
         ElementTree: Padded ``JaxArray`` leaf, or ``leaf`` unchanged if not a ``JaxArray``.
     """
     if isinstance(leaf, JaxArray):
-        import zero_optax as _zero_optax  # noqa: F401
-        import zero_chex
-
         pad_widths: tuple[tuple[int, int], ...] = ((0, pad_len), *((0, 0) for _ in range(leaf.ndim - 1)))
         const_val: int | float | bool = pad_value if isinstance(pad_value, (int, float, bool)) else 0
         padded: JaxArray = _ZERO_JAX_NUMPY_ADAPTER.pad(leaf, pad_widths, constant_values=const_val)
         zero_chex.assert_axis_dimension(padded, 0, batch_size, exception_type=ValueError)
         return padded
     return leaf
+
+
+def pad_batch_elements_result(
+    elements: Sequence[ElementTree],
+    batch_size: int,
+    pad_value: ScalarElement = 0,
+    *,
+    as_jax_array: bool = False,
+) -> Result[GrainDomainError, ElementTree]:
+    """Purely batch ``elements`` and pad along the leading axis to ``batch_size``.
+
+    Args:
+        elements (Sequence[ElementTree]): Input sequence of elements to batch.
+        batch_size (int): Target batch size after padding.
+        pad_value (ScalarElement): Scalar value used to pad incomplete batches.
+        as_jax_array (bool): Whether to emit ``zero_jax.numpy.ndarray`` leaf arrays.
+
+    Returns:
+        Result[GrainDomainError, ElementTree]: ``Ok`` batched & padded PyTree or ``Err``.
+    """
+    if not elements or batch_size <= 0:
+        return Ok([])
+    first = elements[0]
+    prefix_elements: list[ElementTree] = list(elements[:batch_size])
+    pad_len = batch_size - len(prefix_elements)
+    if pad_len > 0 and sys.modules.get("numpy") is not None and (as_jax_array or isinstance(first, JaxArray)):
+        prefix_res = collate_elements_result(prefix_elements, as_jax_array=as_jax_array)
+        if isinstance(prefix_res, Err):
+            return prefix_res
+        return Ok(
+            _map_tree(
+                lambda leaf: _pad_jax_leaf(leaf, pad_len=pad_len, batch_size=batch_size, pad_value=pad_value),
+                prefix_res.value,
+            )
+        )
+    if pad_len > 0:
+        pad_elem = _zero_like_element(first, pad_value=pad_value)
+        prefix_elements.extend([pad_elem for _ in range(pad_len)])
+    return collate_elements_result(prefix_elements, as_jax_array=as_jax_array)
 
 
 def _pad_batch_elements(
@@ -441,9 +621,6 @@ def _pad_batch_elements(
 ) -> ElementTree:
     """Batch ``elements`` and pad along the leading axis to ``batch_size``.
 
-    Uses ``zero_jax.numpy.stack`` and ``zero_jax.numpy.pad`` directly when leaves
-    are ``JaxArray`` instances or ``as_jax_array=True``.
-
     Args:
         elements (Sequence[ElementTree]): Input sequence of elements to batch.
         batch_size (int): Target batch size after padding.
@@ -453,23 +630,14 @@ def _pad_batch_elements(
     Returns:
         ElementTree: Batched and padded PyTree.
     """
-    import sys
-
-    if not elements or batch_size <= 0:
-        return []
-    first = elements[0]
-    prefix_elements: list[ElementTree] = list(elements[:batch_size])
-    pad_len = batch_size - len(prefix_elements)
-    if pad_len > 0 and sys.modules.get("numpy") is not None and (as_jax_array or isinstance(first, JaxArray)):
-        stacked_prefix = _batch_elements(prefix_elements, as_jax_array=as_jax_array)
-        return _map_tree(
-            lambda leaf: _pad_jax_leaf(leaf, pad_len=pad_len, batch_size=batch_size, pad_value=pad_value),
-            stacked_prefix,
+    return raise_grain_boundary(
+        pad_batch_elements_result(
+            elements,
+            batch_size=batch_size,
+            pad_value=pad_value,
+            as_jax_array=as_jax_array,
         )
-    if pad_len > 0:
-        pad_elem = _zero_like_element(first, pad_value=pad_value)
-        prefix_elements.extend([pad_elem for _ in range(pad_len)])
-    return _batch_elements(prefix_elements, as_jax_array=as_jax_array)
+    )
 
 
 def batch_and_pad(
@@ -558,13 +726,11 @@ def _map_tree(
             return _build_frozen_dict(mapped_dict)
         return mapped_dict
     if is_namedtuple_instance(tree):
-        tuple_cls = type(tree)
-        return tuple_cls(*(_map_tree(fn, tree[i]) for i in range(len(tree))))
+        return tree._make(_map_tree(fn, v) for v in tree._asdict().values())
     if isinstance(tree, tuple):
         return tuple(_map_tree(fn, v) for v in tree)
     if isinstance(tree, list):
         return [_map_tree(fn, v) for v in tree]
-    zero_jax.tree_util.tree_map(lambda x: x, 0)
     return fn(tree)
 
 
@@ -603,7 +769,16 @@ __all__ = [
     "_leaf_type_spec",
     "_map_tree",
     "_pad_batch_elements",
+    "_reconstruct_mappable_dataclass",
     "batch_and_pad",
+    "collate_elements_result",
+    "compiler_tree_all_leaves",
+    "compiler_trees_same_structure",
+    "convert_leaf_batch_result",
+    "describe_compiler_tree_def",
     "map_tree",
+    "pad_batch_elements_result",
     "spec_like",
+    "traverse_compiler_tree_result",
+    "traverse_compiler_tree_validation",
 ]

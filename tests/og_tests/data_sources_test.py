@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import multiprocessing as grain_multiprocessing
 import pathlib
 import platform
+from collections.abc import Sequence
 
 from absl import flags
-from absl.testing import absltest
-from absl.testing import parameterized
+from absl.testing import absltest, parameterized
+
 from zero_grain import python as data_sources
 from zero_grain import python as dataset_base
 
@@ -95,7 +95,7 @@ class InMemoryDataSourceTest(DataSourceTest):
         with mp_context.Pool(processes=num_processes) as pool:
             elements_read = pool.starmap(
                 InMemoryDataSourceTest.read_elements,
-                zip([in_memory_ds] * num_processes, indices_for_processes),
+                zip([in_memory_ds] * num_processes, indices_for_processes, strict=True),
             )
             pool.close()
             pool.join()

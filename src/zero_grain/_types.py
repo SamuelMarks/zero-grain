@@ -1,194 +1,33 @@
-"""Strongly typed structural protocols, type variables, and aliases for zero-grain."""
+"""Strongly typed structural protocols, type variables, and CheckedIso bridges for zero-grain."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import sys
-from types import ModuleType
-from typing import Protocol, TypedDict, TypeVar, Union, runtime_checkable
-import ml_switcheroo_compiler.backends.eager_registry as _compiler_eager_registry
-from ml_switcheroo_compiler.backends.eager_registry import EagerOperand, EagerValue
-import ml_switcheroo_compiler.backends.numpy.eager as _compiler_numpy_eager
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Protocol, TypeAlias, TypedDict, TypeGuard, TypeVar, Union, runtime_checkable
+
+from ml_switcheroo_compiler.contracts import CheckedIso
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
-from ml_switcheroo_compiler.core.shape import TensorOrScalar
-import ml_switcheroo_compiler.core.tensor as _compiler_core_tensor
-from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor, TensorConfig as CompilerTensorConfig
-from typing_extensions import TypeAlias, TypeGuard
+from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
+from ml_switcheroo_compiler.core.tensor import TensorConfig as CompilerTensorConfig
+from ml_switcheroo_ir import Ok, Result
+from zero_flax.core import FrozenDict
+from zero_flax.nnx import Rngs as FlaxRngs
+from zero_flax.nnx import RngStream as FlaxRngStream
+from zero_flax.nnx import State as FlaxState
+from zero_flax.nnx import Variable as FlaxVariable
+from zero_flax.nnx.variables import VariableBase as FlaxVariableBase
+from zero_flax.types import ArrayProtocol as FlaxArrayProtocol
+from zero_jax._algebra.dialect import ZERO_JAX_TENSOR_ISO
+from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
+from zero_jax.numpy import ndarray as JaxArray
 
+from zero_grain._errors import GrainDomainError, UnsupportedArrayConversionFault
+from zero_grain._exceptions import raise_grain_boundary
 
-@runtime_checkable
-class _EagerRegistrySourceProtocol(Protocol):
-    """Protocol representing ``ml_switcheroo_compiler.backends.eager_registry`` coercion helpers."""
-
-    def ensure_float(self, val: EagerOperand, default: float = 0.0) -> float:
-        """Coerce ``val`` to a ``float``.
-
-        Args:
-            val (EagerOperand): Input eager operand.
-            default (float): Fallback float value.
-
-        Returns:
-            float: Coerced float value.
-        """
-
-    def ensure_int(self, val: EagerOperand, default: int = 0) -> int:
-        """Coerce ``val`` to an ``int``.
-
-        Args:
-            val (EagerOperand): Input eager operand.
-            default (int): Fallback integer value.
-
-        Returns:
-            int: Coerced integer value.
-        """
-
-    def ensure_opt_int(self, val: EagerOperand) -> int | None:
-        """Coerce ``val`` to an optional ``int``.
-
-        Args:
-            val (EagerOperand): Input eager operand.
-
-        Returns:
-            int | None: Coerced integer or None.
-        """
-
-    def ensure_shape(self, val: EagerOperand) -> tuple[int, ...]:
-        """Coerce ``val`` to a shape tuple.
-
-        Args:
-            val (EagerOperand): Input eager operand.
-
-        Returns:
-            tuple[int, ...]: Shape tuple of ints.
-        """
-
-
-class _EagerRegistryCompatProtocol(_EagerRegistrySourceProtocol, Protocol):
-    """Protocol for binding legacy ``as_*`` aliases onto ``eager_registry``."""
-
-    as_float: Callable[[EagerOperand], float]
-    as_int: Callable[[EagerOperand], int]
-    as_opt_int: Callable[[EagerOperand], int | None]
-    as_shape: Callable[[EagerOperand], tuple[int, ...]]
-
-
-@runtime_checkable
-class _NumpyEagerSourceProtocol(Protocol):
-    """Protocol representing ``ml_switcheroo_compiler.backends.numpy.eager``."""
-
-    def ensure_ndarray(self, val: EagerValue) -> EagerValue:
-        """Coerce ``val`` to a NumPy ndarray.
-
-        Args:
-            val (EagerValue): Input eager value.
-
-        Returns:
-            EagerValue: Coerced NumPy ndarray.
-        """
-
-
-class _NumpyEagerCompatProtocol(_NumpyEagerSourceProtocol, Protocol):
-    """Protocol for binding legacy ``as_ndarray`` onto ``numpy.eager``."""
-
-    as_ndarray: Callable[[EagerValue], EagerValue]
-
-
-@runtime_checkable
-class _CoreTensorSourceProtocol(Protocol):
-    """Protocol representing ``ml_switcheroo_compiler.core.tensor``."""
-
-    def ensure_tensor(self, val: TensorOrScalar) -> CompilerTensor:
-        """Coerce ``val`` to a ``CompilerTensor``.
-
-        Args:
-            val (TensorOrScalar): Input tensor or scalar value.
-
-        Returns:
-            CompilerTensor: Coerced ``CompilerTensor`` instance.
-        """
-
-
-class _CoreTensorCompatProtocol(_CoreTensorSourceProtocol, Protocol):
-    """Protocol for binding legacy ``as_tensor_obj`` onto ``core.tensor``."""
-
-    as_tensor_obj: Callable[[TensorOrScalar], CompilerTensor]
-
-
-def _is_eager_registry_compat(mod: ModuleType) -> TypeGuard[_EagerRegistryCompatProtocol]:
-    """Check whether ``mod`` exposes ``ensure_*`` eager registry functions.
-
-    Args:
-        mod (ModuleType): Candidate module to inspect.
-
-    Returns:
-        TypeGuard[_EagerRegistryCompatProtocol]: True if ``mod`` satisfies ``_EagerRegistrySourceProtocol``.
-    """
-    return isinstance(mod, _EagerRegistrySourceProtocol)
-
-
-def _is_numpy_eager_compat(mod: ModuleType) -> TypeGuard[_NumpyEagerCompatProtocol]:
-    """Check whether ``mod`` exposes ``ensure_ndarray``.
-
-    Args:
-        mod (ModuleType): Candidate module to inspect.
-
-    Returns:
-        TypeGuard[_NumpyEagerCompatProtocol]: True if ``mod`` satisfies ``_NumpyEagerSourceProtocol``.
-    """
-    return isinstance(mod, _NumpyEagerSourceProtocol)
-
-
-def _is_core_tensor_compat(mod: ModuleType) -> TypeGuard[_CoreTensorCompatProtocol]:
-    """Check whether ``mod`` exposes ``ensure_tensor``.
-
-    Args:
-        mod (ModuleType): Candidate module to inspect.
-
-    Returns:
-        TypeGuard[_CoreTensorCompatProtocol]: True if ``mod`` satisfies ``_CoreTensorSourceProtocol``.
-    """
-    return isinstance(mod, _CoreTensorSourceProtocol)
-
-
-def _bridge_compiler_compat(
-    eager_reg: ModuleType = _compiler_eager_registry,
-    numpy_eager: ModuleType = _compiler_numpy_eager,
-    core_tensor: ModuleType = _compiler_core_tensor,
-) -> None:
-    """Bind backward-compatible ``as_*`` aliases onto ``ml_switcheroo_compiler`` modules.
-
-    Args:
-        eager_reg (ModuleType): ``ml_switcheroo_compiler.backends.eager_registry`` module.
-        numpy_eager (ModuleType): ``ml_switcheroo_compiler.backends.numpy.eager`` module.
-        core_tensor (ModuleType): ``ml_switcheroo_compiler.core.tensor`` module.
-    """
-    if _is_eager_registry_compat(eager_reg):
-        eager_reg.as_float = eager_reg.ensure_float
-        eager_reg.as_int = eager_reg.ensure_int
-        eager_reg.as_opt_int = eager_reg.ensure_opt_int
-        eager_reg.as_shape = eager_reg.ensure_shape
-    if _is_numpy_eager_compat(numpy_eager):
-        numpy_eager.as_ndarray = numpy_eager.ensure_ndarray
-    if _is_core_tensor_compat(core_tensor):
-        core_tensor.as_tensor_obj = core_tensor.ensure_tensor
-
-
-_bridge_compiler_compat()
-
-from zero_flax.core import FrozenDict  # noqa: E402
-from zero_flax.nnx import (  # noqa: E402
-    RngStream as FlaxRngStream,
-    Rngs as FlaxRngs,
-    State as FlaxState,
-    Variable as FlaxVariable,
-)
-from zero_flax.nnx.variables import VariableBase as FlaxVariableBase  # noqa: E402
-from zero_flax.types import ArrayProtocol as FlaxArrayProtocol  # noqa: E402
-from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec  # noqa: E402
-from zero_jax.numpy import ndarray as JaxArray  # noqa: E402
-import zero_jax  # noqa: E402
+JAX_COMPILER_TENSOR_ISO: CheckedIso[JaxArray, CompilerTensor] = ZERO_JAX_TENSOR_ISO
 
 ScalarElement: TypeAlias = Union[int, float, bool, str, bytes, complex, None]
 NestedNumericList: TypeAlias = Union[int, float, bool, complex, list["NestedNumericList"]]
@@ -360,17 +199,12 @@ class ZeroArrayProtocol(ArrayProtocol, Protocol):
         """
 
 
-@runtime_checkable
 class DataclassProtocol(Protocol):
-    """Protocol for dataclass instances."""
+    """Structural protocol representing an initialized ``dataclasses.dataclass`` instance.
 
-    @property
-    def __dataclass_fields__(self) -> dict[str, dataclasses.Field[ScalarElement]]:
-        """Return the mapping of dataclass field definitions.
-
-        Returns:
-            dict[str, dataclasses.Field[ScalarElement]]: Dataclass fields mapping.
-        """
+    Narrowed exclusively via ``is_dataclass_instance`` using ``dataclasses.is_dataclass``
+    without accessing dunder attributes directly.
+    """
 
 
 @runtime_checkable
@@ -401,7 +235,12 @@ class MappableDataclassProtocol(Protocol):
 
 @runtime_checkable
 class SharedMemoryMetadataProtocol(Protocol):
-    """Protocol representing shared memory array metadata."""
+    """Protocol representing shared memory array metadata.
+
+    Attributes:
+        name (str): Unique OS shared memory segment identifier.
+        shape (tuple[int, ...]): Array shape tuple.
+    """
 
     name: str
     shape: tuple[int, ...]
@@ -424,25 +263,29 @@ class ArrayConvertibleProtocol(Protocol):
 
 @runtime_checkable
 class NamedTupleProtocol(Protocol):
-    """Protocol for ``collections.namedtuple`` and ``typing.NamedTuple`` instances."""
+    """Protocol for ``collections.namedtuple`` and ``typing.NamedTuple`` instances.
+
+    Attributes:
+        _fields (tuple[str, ...]): Ordered field names declared on the ``NamedTuple``.
+    """
 
     _fields: tuple[str, ...]
 
-    def __len__(self) -> int:
-        """Return the number of tuple fields.
+    def _asdict(self) -> dict[str, ElementTree]:
+        """Return an ordered field-to-value mapping for the named tuple.
 
         Returns:
-            int: Field count.
+            dict[str, ElementTree]: Mapping of field names to element values.
         """
 
-    def __getitem__(self, index: int) -> ElementTree:
-        """Return the field value at ``index``.
+    def _make(self, iterable: Iterable[ElementTree]) -> NamedTupleProtocol:
+        """Construct a new instance of the same named tuple class from ``iterable``.
 
         Args:
-            index (int): Positional field index.
+            iterable (Iterable[ElementTree]): Ordered field values.
 
         Returns:
-            ElementTree: Value at ``index``.
+            NamedTupleProtocol: Reconstructed named tuple instance.
         """
 
 
@@ -507,7 +350,12 @@ class NumpyRandomModuleProtocol(Protocol):
 
 @runtime_checkable
 class NumpyModuleProtocol(Protocol):
-    """Protocol representing ``numpy`` or ``zero_jax.numpy`` array creation functions."""
+    """Protocol representing ``numpy`` or ``zero_jax.numpy`` array creation functions.
+
+    Attributes:
+        ndarray (type[ArrayProtocol]): Concrete array type constructor.
+        random (NumpyRandomModuleProtocol): Random generator namespace.
+    """
 
     ndarray: type[ArrayProtocol]
     random: NumpyRandomModuleProtocol
@@ -575,6 +423,9 @@ def _infer_nested_list_and_shape(
 ) -> tuple[NestedNumericList, tuple[int, ...], str]:
     """Convert ``obj`` into nested numeric lists alongside its inferred ``(shape, dtype_name)``.
 
+    Uses ``JAX_COMPILER_TENSOR_ISO`` and public ``CompilerTensor.data`` / ``.tolist()`` accessors
+    without reaching into private ``_tensor`` or ``_data`` fields.
+
     Args:
         obj (Sequence[ElementTree] | ElementTree): Input sequence or scalar value.
 
@@ -582,14 +433,15 @@ def _infer_nested_list_and_shape(
         tuple[NestedNumericList, tuple[int, ...], str]: ``(nested_payload, shape, dtype_str)``.
     """
     if isinstance(obj, JaxArray):
-        raw_data = obj._tensor._data
+        iso_res = JAX_COMPILER_TENSOR_ISO.to_target(obj)
+        raw_data = iso_res.value.data if isinstance(iso_res, Ok) else None
         if isinstance(raw_data, (int, float, bool)):
             return raw_data, obj.shape, dtype_name(obj.dtype)
         if isinstance(raw_data, Sequence) and not isinstance(raw_data, (str, bytes)):
             seq_items: list[ElementTree] = [item for item in raw_data if isinstance(item, (int, float, bool, list))]
             seq_res, _, _ = _infer_nested_list_and_shape(seq_items)
             return seq_res, obj.shape, dtype_name(obj.dtype)
-        listed_jax = obj.tolist()
+        listed_jax = array_to_list(obj)
         return (
             [x for x in listed_jax if isinstance(x, (int, float, bool, complex, list))]
             if isinstance(listed_jax, list)
@@ -631,8 +483,44 @@ def _make_zero_nested_list(shape: tuple[int, ...], zero_scalar: int | float | bo
     return [sub for _ in range(shape[0])]
 
 
+def _pad_nested_list(
+    data: NestedNumericList,
+    shape: tuple[int, ...],
+    pad_width: tuple[tuple[int, int], ...],
+    fill: int | float | bool,
+) -> NestedNumericList:
+    """Recursively pad a nested list along each axis according to ``pad_width``.
+
+    Args:
+        data (NestedNumericList): Input nested list or scalar.
+        shape (tuple[int, ...]): Shape of ``data``.
+        pad_width (tuple[tuple[int, int], ...]): Per-axis ``(before, after)`` padding counts.
+        fill (int | float | bool): Constant padding scalar.
+
+    Returns:
+        NestedNumericList: Padded nested list matching padded dimensions.
+    """
+    if not shape or not pad_width or not isinstance(data, list):
+        return data
+    before, after = pad_width[0]
+    rest_shape = shape[1:]
+    rest_pad = pad_width[1:]
+    padded_rest_shape = tuple(
+        dim + (rest_pad[i][0] + rest_pad[i][1] if i < len(rest_pad) else 0) for i, dim in enumerate(rest_shape)
+    )
+    padded_children: list[NestedNumericList] = [_pad_nested_list(item, rest_shape, rest_pad, fill) for item in data]
+    before_rows = [_make_zero_nested_list(padded_rest_shape, fill) for _ in range(max(0, before))]
+    after_rows = [_make_zero_nested_list(padded_rest_shape, fill) for _ in range(max(0, after))]
+    return [*before_rows, *padded_children, *after_rows]
+
+
 class _ZeroJaxNumpyAdapter:
-    """Adapter wrapping ``zero_jax.numpy`` to satisfy ``NumpyModuleProtocol`` with dtype preservation."""
+    """Adapter wrapping ``zero_jax.numpy`` to satisfy ``NumpyModuleProtocol`` with dtype preservation.
+
+    Attributes:
+        ndarray (type[ArrayProtocol]): ``zero_jax.numpy.ndarray`` class reference.
+        random (NumpyRandomModuleProtocol): Deterministic random adapter.
+    """
 
     ndarray: type[ArrayProtocol] = JaxArray
     random: NumpyRandomModuleProtocol = _ZeroJaxRandomAdapter()
@@ -697,7 +585,7 @@ class _ZeroJaxNumpyAdapter:
         return JaxArray(CompilerTensor(zeros_payload, CompilerTensorConfig(a.shape, target_dt, CompilerDevice("cpu"))))
 
     def stack(self, arrays: Sequence[JaxArray], axis: int = 0) -> JaxArray:
-        """Stack ``arrays`` along ``axis`` using ``zero_jax.numpy.stack``.
+        """Stack ``arrays`` along ``axis`` into a new ``JaxArray``.
 
         Args:
             arrays (Sequence[JaxArray]): Sequence of ``JaxArray`` instances with matching shapes.
@@ -706,8 +594,12 @@ class _ZeroJaxNumpyAdapter:
         Returns:
             JaxArray: Stacked ``zero_jax.numpy.ndarray``.
         """
-        res = zero_jax.numpy.stack(list(arrays), axis=axis)
-        return res if isinstance(res, JaxArray) else self.array(list(arrays))
+        stacked = self.array(list(arrays))
+        if axis == 0 or stacked.ndim <= 1:
+            return stacked
+        resolved_axis = axis if axis >= 0 else stacked.ndim + axis
+        axes = [*range(1, resolved_axis + 1), 0, *range(resolved_axis + 1, stacked.ndim)]
+        return stacked.transpose(*axes)
 
     def pad(
         self,
@@ -715,7 +607,7 @@ class _ZeroJaxNumpyAdapter:
         pad_width: tuple[tuple[int, int], ...],
         constant_values: int | float | bool = 0,
     ) -> JaxArray:
-        """Pad ``array`` using ``zero_jax.numpy.pad``.
+        """Pad ``array`` with ``constant_values`` according to ``pad_width``.
 
         Args:
             array (JaxArray): Input ``JaxArray`` to pad.
@@ -725,8 +617,9 @@ class _ZeroJaxNumpyAdapter:
         Returns:
             JaxArray: Padded ``zero_jax.numpy.ndarray``.
         """
-        res = zero_jax.numpy.pad(array, pad_width, mode="constant", constant_values=constant_values)
-        return res if isinstance(res, JaxArray) else array
+        nested_data, shape, inferred_dt = _infer_nested_list_and_shape(array)
+        padded_data = _pad_nested_list(nested_data, shape, pad_width, constant_values)
+        return self.array(padded_data, dtype=inferred_dt)
 
 
 _ZERO_JAX_NUMPY_ADAPTER: _ZeroJaxNumpyAdapter = _ZeroJaxNumpyAdapter()
@@ -746,7 +639,16 @@ class AbslLoggingModuleProtocol(Protocol):
 
 
 class CheckpointStateDict(TypedDict, total=False):
-    """Typed dictionary representing serialized ``DataLoaderIterator`` state."""
+    """Typed dictionary representing serialized ``DataLoaderIterator`` state.
+
+    Attributes:
+        version (int): Checkpoint schema version number.
+        last_seen_indices (dict[str, int]): Per-worker last consumed record index.
+        last_worker_index (int): Last active worker stream index.
+        worker_count (int): Configured worker count.
+        sampler (str): ``repr`` of the iterator's sampler.
+        data_source (str): ``repr`` of the iterator's data source.
+    """
 
     version: int
     last_seen_indices: dict[str, int]
@@ -800,6 +702,28 @@ def get_numpy_module() -> NumpyModuleProtocol | None:
     return _ZERO_JAX_NUMPY_ADAPTER
 
 
+def array_to_list_result(
+    arr: ArrayProtocol,
+) -> Result[GrainDomainError, list[ScalarElement] | list[NestedNumericList] | ScalarElement]:
+    """Total conversion from ``ArrayProtocol`` into nested Python lists or a scalar wrapped in ``Result``.
+
+    Args:
+        arr (ArrayProtocol): Array instance to convert.
+
+    Returns:
+        Result[GrainDomainError, list[ScalarElement] | list[NestedNumericList] | ScalarElement]:
+            ``Ok`` nested list/scalar representation or ``Err(UnsupportedArrayConversionFault)``.
+    """
+    if isinstance(arr, ToListArrayProtocol):
+        return Ok(arr.tolist())
+    if isinstance(arr, ZeroArrayProtocol):
+        zero_list: list[ScalarElement] = list(arr.to_list())
+        return Ok(zero_list)
+    from ml_switcheroo_ir import Err
+
+    return Err(UnsupportedArrayConversionFault(type_name=str(type(arr))))
+
+
 def array_to_list(arr: ArrayProtocol) -> list[ScalarElement] | list[NestedNumericList] | ScalarElement:
     """Convert any ``ArrayProtocol`` instance into nested Python lists or a scalar.
 
@@ -808,16 +732,8 @@ def array_to_list(arr: ArrayProtocol) -> list[ScalarElement] | list[NestedNumeri
 
     Returns:
         list[ScalarElement] | list[NestedNumericList] | ScalarElement: Nested list or scalar representation.
-
-    Raises:
-        TypeError: If ``arr`` does not implement ``tolist()`` or ``to_list()``.
     """
-    if isinstance(arr, ToListArrayProtocol):
-        return arr.tolist()
-    if isinstance(arr, ZeroArrayProtocol):
-        zero_list: list[ScalarElement] = [x for x in arr.to_list()]
-        return zero_list
-    raise TypeError(f"Unsupported ArrayProtocol type for list conversion: {type(arr)}")
+    return raise_grain_boundary(array_to_list_result(arr))
 
 
 def is_dataclass_instance(value: ElementTree) -> TypeGuard[DataclassProtocol]:
@@ -851,7 +767,7 @@ def is_namedtuple_instance(value: ElementTree) -> TypeGuard[NamedTupleProtocol]:
         value (ElementTree): Candidate value to inspect.
 
     Returns:
-        TypeGuard[NamedTupleProtocol]: True if ``value`` is a tuple with ``_fields``.
+        TypeGuard[NamedTupleProtocol]: True if ``value`` is a tuple implementing ``NamedTupleProtocol``.
     """
     return isinstance(value, tuple) and isinstance(value, NamedTupleProtocol)
 
@@ -890,6 +806,7 @@ __all__ = [
     "FlaxVariable",
     "FlaxVariableBase",
     "FrozenDict",
+    "JAX_COMPILER_TENSOR_ISO",
     "JaxArray",
     "JaxArrayLikeSpec",
     "MappableDataclassProtocol",
@@ -915,6 +832,7 @@ __all__ = [
     "_infer_nested_list_and_shape",
     "_make_zero_nested_list",
     "array_to_list",
+    "array_to_list_result",
     "dtype_name",
     "get_numpy_module",
     "is_dataclass_instance",

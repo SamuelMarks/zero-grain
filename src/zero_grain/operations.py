@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Generic
+
+from zero_grain._exceptions import raise_grain_boundary
+from zero_grain._identifiers import parse_positive_field
 from zero_grain._rng import create_rng, derive_rng
 from zero_grain._tree import _batch_elements, map_tree
 from zero_grain._types import (
@@ -80,7 +83,12 @@ class Operation(Generic[T_in, T_out]):
 
 
 class MapOperation(Operation[T_in, T_out]):
-    """Operation applying a deterministic function or ``MapTransform`` to each record."""
+    """Operation applying a deterministic function or ``MapTransform`` to each record.
+
+    Attributes:
+        map_function (Callable[[T_in], T_out] | MapTransform[T_in, T_out] | None):
+            Configured map callable or transform.
+    """
 
     def __init__(
         self,
@@ -154,7 +162,12 @@ class MapOperation(Operation[T_in, T_out]):
 
 
 class MapWithIndexOperation(Operation[T_in, T_out]):
-    """Operation applying an index-aware callable or ``MapWithIndexTransform`` to each record."""
+    """Operation applying an index-aware callable or ``MapWithIndexTransform`` to each record.
+
+    Attributes:
+        map_function (Callable[[int, T_in], T_out] | MapWithIndexTransform[T_in, T_out] | None):
+            Configured index-aware map callable or transform.
+    """
 
     def __init__(
         self,
@@ -230,7 +243,14 @@ class MapWithIndexOperation(Operation[T_in, T_out]):
 
 
 class RandomMapOperation(Operation[T_in, T_out]):
-    """Operation applying a stochastic callable or ``RandomMapTransform`` to each record."""
+    """Operation applying a stochastic callable or ``RandomMapTransform`` to each record.
+
+    Attributes:
+        map_function (Callable[[T_in, RNGGeneratorProtocol], T_out] | RandomMapTransform[T_in, T_out] | None):
+            Configured stochastic callable or transform.
+        random_map_function (Callable[[T_in, RNGGeneratorProtocol], T_out] | RandomMapTransform[T_in, T_out] | None):
+            Alias attribute referencing ``map_function``.
+    """
 
     def __init__(
         self,
@@ -316,7 +336,14 @@ class RandomMapOperation(Operation[T_in, T_out]):
 
 
 class FilterOperation(Operation[T_in, T_in]):
-    """Operation filtering records based on a predicate callable or ``FilterTransform``."""
+    """Operation filtering records based on a predicate callable or ``FilterTransform``.
+
+    Attributes:
+        condition_function (Callable[[T_in], bool] | FilterTransform[T_in] | None):
+            Configured filter predicate callable or transform.
+        dataset_options (DatasetOptions | None):
+            Optional filter drop-ratio warning and error threshold options.
+    """
 
     def __init__(
         self,
@@ -402,7 +429,12 @@ class FilterOperation(Operation[T_in, T_in]):
 
 
 class FlatMapOperation(Operation[T_in, T_out]):
-    """Operation expanding each input record into zero or more output records."""
+    """Operation expanding each input record into zero or more output records.
+
+    Attributes:
+        flat_map_function (Callable[[T_in], Iterable[T_out]] | FlatMapTransform[T_in, T_out] | None):
+            Configured flat-map callable or transform.
+    """
 
     def __init__(
         self,
@@ -473,7 +505,14 @@ def _convert_leaf_to_shm(leaf: ElementTree) -> ElementTree:
 
 
 class BatchOperation(Operation[T_in, ElementTree]):
-    """Operation collating consecutive records into batches of size ``batch_size``."""
+    """Operation collating consecutive records into batches of size ``batch_size``.
+
+    Attributes:
+        batch_size (int): Number of records per batch.
+        drop_remainder (bool): Whether incomplete final batches are dropped.
+        batch_fn (Callable[[Sequence[T_in]], ElementTree] | None): Optional custom batching callable.
+        as_jax_array (bool): Whether leaves are stacked directly into ``zero_jax.numpy.ndarray``.
+    """
 
     def __init__(
         self,
@@ -490,14 +529,10 @@ class BatchOperation(Operation[T_in, ElementTree]):
             drop_remainder (bool): Whether to drop incomplete final batches.
             batch_fn (Callable[[Sequence[T_in]], ElementTree] | None): Custom batching callable.
             as_jax_array (bool): Whether to stack leaves directly into ``zero_jax.numpy.ndarray`` tensors.
-
-        Raises:
-            ValueError: If ``batch_size <= 0``.
         """
         super().__init__()
-        if batch_size <= 0:
-            raise ValueError(f"batch_size must be positive, got {batch_size}")
-        self.batch_size = batch_size
+        validated_bs = raise_grain_boundary(parse_positive_field("batch_size", batch_size))
+        self.batch_size = int(validated_bs)
         self.drop_remainder = drop_remainder
         self.batch_fn = batch_fn
         self.as_jax_array = as_jax_array

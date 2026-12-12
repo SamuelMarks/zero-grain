@@ -132,3 +132,15 @@ sequenceDiagram
 
 ### Trace-to-AST Linking
 To provide clear error messages and allow for framework-specific syntactic rewrites, the compiler dynamically links trace operations to the original Python syntax trees. Leveraging `inspect.currentframe()`, every `LogicalNode` emitted into the IR captures a `source_ast_ref` binding it back to the exact file path, line number, and AST ID in the user's source code.
+
+---
+
+## `zero-grain` Haskell-Inspired Pure Algebraic Core (`v0.0.9` / `v0.0.4`)
+
+While `zero_grain`, `zero_grain.python`, and `zero_grain.experimental` preserve 100% upstream Google Grain API and boundary exception parity, the internal implementation separates an imperative public boundary shell from a pure algebraic core:
+
+- **Closed Domain Error Sum Type (`_errors.py`, `_exceptions.py`)**: 18 frozen, slotted `@dataclass(frozen=True, slots=True)` non-`Exception` variants (`GrainDomainError`) eliminated via exhaustive structural `match` (`fold_grain_error`, `format_grain_error`, `GRAIN_DOMAIN_ERROR_EQ`, `GRAIN_DOMAIN_ERROR_PRETTY`) and projected to upstream Python exceptions strictly at public entry points (`raise_grain_boundary`, `raise_grain_validation_boundary`).
+- **Refined `NewType` Identifiers (`_identifiers.py`)**: `SeedU32`, `FeistelRounds`, `NonZeroStep`, `UnitIntervalRatio`, `WorkerId`, `RecordIndex`, `RecordKey`, `EpochCount`, and `ShmSegmentName` equipped with `Eq`, `Ord`, and `HashableWitness` dictionaries and total `Result` / `Validation[NonEmpty[GrainDomainError], ...]` smart constructors rejecting `bool` via `is_non_bool_int`.
+- **Closed Dataset Stage Sum Type (`_stages.py`)**: `DatasetStage = SourceStage | OpsStage | SliceStage | RepeatStage | ShuffleStage | MixStage | BatchStage` evaluated via `STAGE_LENGTH_FOLD` (`RecursiveFold`) and pure stage catamorphisms.
+- **Codec, `CheckedIso`, `PyTreeNodeTypeclass`, & Dialect Laws (`checkpoint.py`, `record.py`, `_tree.py`, `_rng.py`, `_dialect.py`)**: Frozen `CheckpointState` with `CHECKPOINT_STATE_JSON_CODEC`, `CHECKPOINT_STATE_BYTES_CODEC`, and `CHECKPOINT_STATE_DICT_ISO`; `RECORD_METADATA_PYTREE_TYPECLASS` & `RECORD_PYTREE_TYPECLASS`; `GRAIN_RNG_DISCIPLINE`; and `ZERO_GRAIN_DIALECT_CONTRACT` (`FrontendDialectContract`).
+- **Certified IR Lowering (`_ir_lowering.py`)**: Pure lowering of `MapDataset`, `IterDataset`, and `DataLoader` pipelines to `FrozenLogicalGraph` and cumulative covariant `ProvenGraph[AcyclicAndSchemaPhase]` verified against `GRAIN_REGISTRY`.

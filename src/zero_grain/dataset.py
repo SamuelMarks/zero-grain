@@ -1,13 +1,48 @@
-"""MapDataset, IterDataset, and DatasetIterator abstractions for zero-grain."""
+"""MapDataset, IterDataset, and DatasetIterator abstractions backed by the closed DatasetStage ADT."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-import enum
 import math
-from typing import Generic, Union, overload
-from typing_extensions import TypeAlias
-from zero_grain._rng import _resolve_seed_int, index_shuffle
+from collections.abc import Callable, Sequence
+from typing import Generic, TypeAlias, Union, overload
+
+import zero_chex
+from ml_switcheroo_ir import (
+    Err,
+    Ok,
+    PositiveInt,
+    Result,
+    is_non_bool_int,
+)
+
+from zero_grain._errors import (
+    GrainDomainError,
+    IndexOutOfBoundsFault,
+    MixingWeightsFault,
+)
+from zero_grain._exceptions import raise_grain_boundary
+from zero_grain._identifiers import (
+    EpochCount,
+    as_non_negative_int,
+    parse_epoch_count,
+    parse_positive_field,
+)
+from zero_grain._rng import _resolve_seed_int
+from zero_grain._stages import (
+    BatchStage,
+    DatasetStage,
+    MixStage,
+    OpsStage,
+    RepeatStage,
+    ShuffleStage,
+    SliceStage,
+    SourceStage,
+    evaluate_stage_at,
+    extract_stage_filter_options,
+    stage_cumulative_ops,
+    stage_length,
+    stage_needs_graph_evaluation,
+)
 from zero_grain._tree import spec_like
 from zero_grain._types import (
     ArrayProtocol,
@@ -53,61 +88,13 @@ from zero_grain.transforms import (
 )
 
 
-class _DatasetStepKind(enum.Enum):
-    """Enumeration of stage evaluation kinds in a ``MapDataset`` graph."""
-
-    SOURCE = "source"
-    OPS = "ops"
-    SLICE = "slice"
-    REPEAT = "repeat"
-    SHUFFLE = "shuffle"
-    MIX = "mix"
-    BATCH = "batch"
-
-
-def _normalize_step_kind(kind: _DatasetStepKind | str) -> _DatasetStepKind:
-    """Normalize a ``_DatasetStepKind`` or string step identifier into ``_DatasetStepKind``.
-
-    Args:
-        kind (_DatasetStepKind | str): Step kind enum or string value.
-
-    Returns:
-        _DatasetStepKind: Normalized ``_DatasetStepKind`` member.
-    """
-    if isinstance(kind, _DatasetStepKind):
-        return kind
-    return _DatasetStepKind(kind)
-
-
-def _apply_single_index_operations(
-    raw_value: ElementTree,
-    index: int,
-    seed: int | None,
-    operations: Sequence[Operation[ElementTree, ElementTree]],
-) -> tuple[bool, ElementTree]:
-    """Apply element-wise ``operations`` to ``raw_value`` at ``index``.
-
-    Args:
-        raw_value (ElementTree): Initial source element.
-        index (int): Logical record index.
-        seed (int | None): Base RNG seed for stochastic operations.
-        operations (Sequence[Operation[ElementTree, ElementTree]]): Operations to evaluate.
-
-    Returns:
-        tuple[bool, ElementTree]: ``(kept, transformed_element)`` where ``kept`` is False if filtered out.
-    """
-    current: ElementTree = raw_value
-    for op_idx, op in enumerate(operations):
-        if isinstance(op, FilterOperation):
-            if not op.filter(current):
-                return False, None
-        else:
-            current = op.apply_element(current, index=index, seed=seed, op_seed=op_idx)
-    return True, current
-
-
 class DatasetSelectionMap:
-    """Selection map mapping global dataset indices across mixed or interleaved datasets."""
+    """Selection map mapping global dataset indices across mixed or interleaved datasets.
+
+    Attributes:
+        args (tuple[ElementTree, ...]): Positional initialization arguments.
+        kwargs (dict[str, ElementTree]): Keyword initialization arguments.
+    """
 
     def __init__(
         self,
@@ -119,23 +106,28 @@ class DatasetSelectionMap:
         Args:
             *args (ElementTree): Optional positional length or parent lengths.
             **kwargs (ElementTree): Optional keyword arguments (supports ``parent_lengths``).
-
-        Raises:
-            ValueError: If any parent length in ``parent_lengths`` is negative.
         """
         self.args = args
         self.kwargs = kwargs
         kw_lengths = kwargs.get("parent_lengths")
         if isinstance(kw_lengths, (list, tuple)):
-            self._parent_lengths: tuple[int, ...] = tuple(int(x) for x in kw_lengths if isinstance(x, int))
+            self._parent_lengths: tuple[int, ...] = tuple(int(x) for x in kw_lengths if is_non_bool_int(x))
         elif len(args) == 1 and isinstance(args[0], (list, tuple)):
-            self._parent_lengths = tuple(int(x) for x in args[0] if isinstance(x, int))
-        elif len(args) >= 1 and all(isinstance(x, int) for x in args):
-            self._parent_lengths = tuple(int(x) for x in args if isinstance(x, int))
+            self._parent_lengths = tuple(int(x) for x in args[0] if is_non_bool_int(x))
+        elif len(args) >= 1 and all(is_non_bool_int(x) for x in args):
+            self._parent_lengths = tuple(int(x) for x in args if is_non_bool_int(x))
         else:
             self._parent_lengths = ()
         if any(ln < 0 for ln in self._parent_lengths):
-            raise ValueError("parent_lengths must be non-negative")
+            raise_grain_boundary(
+                Err(
+                    MixingWeightsFault(
+                        num_weights=0,
+                        num_parents=len(self._parent_lengths),
+                        detail="parent_lengths must be non-negative",
+                    )
+                )
+            )
         self._mapping: list[tuple[int, int]] = self._build_interleaved_mapping(self._parent_lengths)
 
     @staticmethod
@@ -160,13 +152,58 @@ class DatasetSelectionMap:
                     table.append((parent_idx, elem_idx))
         return table
 
+    def length(self) -> int:
+        """Return total mapped element count (``StageSelectionProtocol``).
+
+        Returns:
+            int: Length of the selection map.
+        """
+        return len(self._mapping)
+
+    def select(self, index: int) -> tuple[int, int]:
+        """Map global ``index`` to ``(dataset_index, dataset_element_index)`` (``StageSelectionProtocol``).
+
+        Args:
+            index (int): Global element index.
+
+        Returns:
+            tuple[int, int]: Pair of ``(dataset_index, element_index)``.
+        """
+        if not self._mapping:
+            if index < 0:
+                return raise_grain_boundary(
+                    Err(
+                        IndexOutOfBoundsFault(
+                            container_name="DatasetSelectionMap",
+                            index=index,
+                            length=0,
+                            message=f"DatasetSelectionMap index {index} out of range",
+                        )
+                    )
+                )
+            return (0, index)
+        total = len(self._mapping)
+        resolved = index + total if index < 0 else index
+        if resolved < 0 or resolved >= total:
+            return raise_grain_boundary(
+                Err(
+                    IndexOutOfBoundsFault(
+                        container_name="DatasetSelectionMap",
+                        index=resolved,
+                        length=total,
+                        message=f"DatasetSelectionMap index {resolved} out of range for length {total}",
+                    )
+                )
+            )
+        return self._mapping[resolved]
+
     def __len__(self) -> int:
         """Return the total number of mapped elements.
 
         Returns:
             int: Length of the selection map.
         """
-        return len(self._mapping)
+        return self.length()
 
     def __getitem__(self, index: int) -> tuple[int, int]:
         """Map global ``index`` to ``(dataset_index, dataset_element_index)``.
@@ -176,20 +213,8 @@ class DatasetSelectionMap:
 
         Returns:
             tuple[int, int]: Pair of ``(dataset_index, element_index)``.
-
-        Raises:
-            IndexError: If ``index`` is out of bounds for a non-empty selection map.
         """
-        if not self._mapping:
-            if index < 0:
-                raise IndexError(f"DatasetSelectionMap index {index} out of range")
-            return (0, index)
-        total = len(self._mapping)
-        if index < 0:
-            index += total
-        if index < 0 or index >= total:
-            raise IndexError(f"DatasetSelectionMap index {index} out of range for length {total}")
-        return self._mapping[index]
+        return self.select(index)
 
 
 WeightsInputSpec: TypeAlias = Union[
@@ -198,25 +223,17 @@ WeightsInputSpec: TypeAlias = Union[
 ]
 
 
-def _extract_weight_float(raw_val: float | int | CompilerTensor | ArrayProtocol) -> float:
-    """Validate and convert a raw or scheduled weight value into a Python ``float``.
-
-    Validates finiteness via ``zero_chex.assert_tree_all_finite`` and non-negativity
-    via ``zero_chex.assert_scalar_non_negative``.
+def extract_weight_float_result(
+    raw_val: float | int | CompilerTensor | ArrayProtocol,
+) -> Result[GrainDomainError, float]:
+    """Purely validate finiteness and non-negativity of a weight scalar or tensor into ``Result``.
 
     Args:
         raw_val (float | int | CompilerTensor | ArrayProtocol): Weight scalar or tensor.
 
     Returns:
-        float: Validated non-negative finite weight float.
-
-    Raises:
-        ValueError: If ``raw_val`` is non-finite or negative.
+        Result[GrainDomainError, float]: ``Ok(weight_float)`` or ``Err(MixingWeightsFault)``.
     """
-    import zero_optax as _zero_optax  # noqa: F401
-    import zero_chex
-
-    zero_chex.assert_tree_all_finite(raw_val, exception_type=ValueError)
     if isinstance(raw_val, CompilerTensor):
         extracted = array_to_list(JaxArray(raw_val))
         scalar_val = extracted[0] if isinstance(extracted, list) and len(extracted) > 0 else extracted
@@ -227,6 +244,39 @@ def _extract_weight_float(raw_val: float | int | CompilerTensor | ArrayProtocol)
         f_val = float(scalar_val) if isinstance(scalar_val, (int, float)) else 0.0
     else:
         f_val = float(raw_val)
+    if not math.isfinite(f_val):
+        return Err(
+            MixingWeightsFault(
+                num_weights=1,
+                num_parents=1,
+                detail=f"weight must be finite, got {f_val}",
+            )
+        )
+    if f_val < 0.0:
+        return Err(
+            MixingWeightsFault(
+                num_weights=1,
+                num_parents=1,
+                detail="weights must be non-negative",
+            )
+        )
+    return Ok(f_val)
+
+
+def _extract_weight_float(raw_val: float | int | CompilerTensor | ArrayProtocol) -> float:
+    """Validate and convert a raw or scheduled weight value into a Python ``float``.
+
+    Validates finiteness via ``zero_chex.assert_tree_all_finite`` and non-negativity
+    via ``extract_weight_float_result`` + ``zero_chex.assert_scalar_non_negative``.
+
+    Args:
+        raw_val (float | int | CompilerTensor | ArrayProtocol): Weight scalar or tensor.
+
+    Returns:
+        float: Validated non-negative finite weight float.
+    """
+    zero_chex.assert_tree_all_finite(raw_val, exception_type=ValueError)
+    f_val = raise_grain_boundary(extract_weight_float_result(raw_val))
     zero_chex.assert_scalar_non_negative(
         f_val,
         custom_message="weights must be non-negative",
@@ -235,29 +285,27 @@ def _extract_weight_float(raw_val: float | int | CompilerTensor | ArrayProtocol)
     return f_val
 
 
-def _evaluate_weights_at_step(
+def evaluate_weights_at_step_result(
     weights_spec: WeightsInputSpec | ElementTree | None,
     step: int,
     num_parents: int,
     *,
     strict_length: bool = True,
-) -> tuple[float, ...]:
-    """Evaluate static or ``zero_optax`` schedule mixing weights at ``step``.
+) -> Result[GrainDomainError, tuple[float, ...]]:
+    """Purely evaluate static or scheduled mixing weights at ``step`` into ``Result``.
 
     Args:
-        weights_spec (WeightsInputSpec | ElementTree | None): Static weights, ``zero_optax`` schedules, or callable.
+        weights_spec (WeightsInputSpec | ElementTree | None): Static weights, schedules, or callable.
         step (int): Dataset step index.
         num_parents (int): Expected number of parent datasets.
-        strict_length (bool): Whether to raise ``ValueError`` if ``len(weights) != num_parents``.
+        strict_length (bool): Whether mismatched ``len(weights) != num_parents`` returns ``Err``.
 
     Returns:
-        tuple[float, ...]: Normalized weights summing to 1.0 at ``step``.
-
-    Raises:
-        ValueError: If weights length mismatches ``num_parents``, any weight is negative/non-finite, or sum <= 0.
+        Result[GrainDomainError, tuple[float, ...]]:
+            ``Ok`` normalized weight tuple summing to ``1.0`` (or ``()``), or ``Err(MixingWeightsFault)``.
     """
     if weights_spec is None:
-        return tuple(1.0 / num_parents for _ in range(num_parents)) if num_parents > 0 else ()
+        return Ok(tuple(1.0 / num_parents for _ in range(num_parents)) if num_parents > 0 else ())
     raw_items: list[float | int | CompilerTensor | ArrayProtocol] = []
     if callable(weights_spec):
         seq_res = weights_spec(step)
@@ -270,20 +318,69 @@ def _evaluate_weights_at_step(
             elif isinstance(item, (int, float, ArrayProtocol)):
                 raw_items.append(item)
     if not raw_items:
-        return tuple(1.0 / num_parents for _ in range(num_parents)) if num_parents > 0 else ()
+        return Ok(tuple(1.0 / num_parents for _ in range(num_parents)) if num_parents > 0 else ())
     if num_parents > 0 and len(raw_items) != num_parents:
         if strict_length:
-            raise ValueError(f"weights length {len(raw_items)} must match parent_lengths length {num_parents}")
-        return tuple(1.0 / num_parents for _ in range(num_parents))
-    floats = [_extract_weight_float(x) for x in raw_items]
+            return Err(
+                MixingWeightsFault(
+                    num_weights=len(raw_items),
+                    num_parents=num_parents,
+                    detail=f"weights length {len(raw_items)} must match parent_lengths length {num_parents}",
+                )
+            )
+        return Ok(tuple(1.0 / num_parents for _ in range(num_parents)))
+    floats: list[float] = []
+    for item_val in raw_items:
+        w_res = extract_weight_float_result(item_val)
+        if isinstance(w_res, Err):
+            return w_res
+        floats.append(w_res.value)
     weight_sum = sum(floats)
     if weight_sum <= 0.0:
-        raise ValueError("sum of weights must be positive")
-    return tuple(w / weight_sum for w in floats)
+        return Err(
+            MixingWeightsFault(
+                num_weights=len(floats),
+                num_parents=num_parents,
+                detail="sum of weights must be positive",
+            )
+        )
+    return Ok(tuple(w / weight_sum for w in floats))
+
+
+def _evaluate_weights_at_step(
+    weights_spec: WeightsInputSpec | ElementTree | None,
+    step: int,
+    num_parents: int,
+    *,
+    strict_length: bool = True,
+) -> tuple[float, ...]:
+    """Evaluate static or scheduled mixing weights at ``step``.
+
+    Args:
+        weights_spec (WeightsInputSpec | ElementTree | None): Static weights, schedules, or callable.
+        step (int): Dataset step index.
+        num_parents (int): Expected number of parent datasets.
+        strict_length (bool): Whether to raise ``ValueError`` if ``len(weights) != num_parents``.
+
+    Returns:
+        tuple[float, ...]: Normalized weights summing to 1.0 at ``step``.
+    """
+    return raise_grain_boundary(
+        evaluate_weights_at_step_result(
+            weights_spec,
+            step=step,
+            num_parents=num_parents,
+            strict_length=strict_length,
+        )
+    )
 
 
 class SelectionWithReplacementMap(DatasetSelectionMap):
-    """Selection map sampling across multiple parent datasets with replacement according to static or scheduled weights."""
+    """Selection map sampling across multiple parent datasets with replacement according to static or scheduled weights.
+
+    Attributes:
+        weights (tuple[float, ...]): Normalized initial step-0 parent weights.
+    """
 
     def __init__(
         self,
@@ -295,14 +392,11 @@ class SelectionWithReplacementMap(DatasetSelectionMap):
         Args:
             *args (ElementTree): Optional positional parent lengths or weights.
             **kwargs (ElementTree | WeightsInputSpec): Optional keyword arguments (``parent_lengths``, ``weights``, ``total_size``).
-
-        Raises:
-            ValueError: If any weight is negative, non-finite, or all weights sum to zero.
         """
         base_kwargs: dict[str, ElementTree] = {}
         raw_pl = kwargs.get("parent_lengths")
         if isinstance(raw_pl, (list, tuple)):
-            base_kwargs["parent_lengths"] = [int(x) for x in raw_pl if isinstance(x, int)]
+            base_kwargs["parent_lengths"] = [int(x) for x in raw_pl if is_non_bool_int(x)]
         super().__init__(*args, **base_kwargs)
         raw_weights = kwargs.get("weights")
         self._weights_spec: WeightsInputSpec | ElementTree | None = raw_weights
@@ -313,8 +407,8 @@ class SelectionWithReplacementMap(DatasetSelectionMap):
             self.weights = ()
 
         raw_total = kwargs.get("total_size")
-        if isinstance(raw_total, int) and not isinstance(raw_total, bool):
-            total_size = max(0, raw_total)
+        if is_non_bool_int(raw_total):
+            total_size = max(0, int(raw_total))
         else:
             total_size = sum(max(0, ln) for ln in self._parent_lengths)
 
@@ -332,7 +426,7 @@ class SelectionWithReplacementMap(DatasetSelectionMap):
     ) -> list[tuple[int, int]]:
         """Construct a deterministic Deficit-Round-Robin schedule with replacement across ``lengths``.
 
-        Evaluates any ``zero_optax`` schedules at each step ``step_idx`` to shift sampling proportions.
+        Evaluates any curriculum schedules at each step ``step_idx`` to shift sampling proportions.
 
         Args:
             lengths (Sequence[int]): Parent dataset lengths.
@@ -474,7 +568,13 @@ class _MapDatasetSourceDescriptor:
 
 
 class MapDataset(Generic[T_co]):
-    """Random-access dataset supporting lazy functional transformations and parent composition."""
+    """Random-access dataset supporting lazy functional transformations over a closed ``DatasetStage`` ADT.
+
+    Attributes:
+        parents (tuple[MapDataset[ElementTree], ...]): Immediate parent ``MapDataset`` instances.
+        operations (tuple[Operation[ElementTree, ElementTree], ...]): Cumulative operation chain up to this stage.
+        source (_MapDatasetSourceDescriptor): Descriptor supporting ``MapDataset.source(...)`` and ``ds.source``.
+    """
 
     _backing_source: RandomAccessDataSource[ElementTree] | Sequence[ElementTree]
 
@@ -485,18 +585,11 @@ class MapDataset(Generic[T_co]):
         ) = (),
         selection_map: DatasetSelectionMap | None = None,
         *,
-        _source_override: RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None = None,
-        _operations_override: tuple[Operation[ElementTree, ElementTree], ...] | None = None,
-        _local_ops_override: tuple[Operation[ElementTree, ElementTree], ...] | None = None,
-        _seed_override: int | None = None,
-        _shuffled_override: bool | None = None,
-        _slice_range_override: range | None = None,
-        _num_epochs_override: int | None = None,
-        _step_kind: _DatasetStepKind | str = _DatasetStepKind.SOURCE,
-        _step_slice: range | None = None,
-        _step_epochs: int = 1,
-        _step_shuffle_seed: int | None = None,
-        _reassemble_every_epoch: bool = True,
+        _stage: DatasetStage | None = None,
+        _seed: int | None = None,
+        _shuffled: bool = False,
+        _slice_range: range | None = None,
+        _num_epochs: int | None = 1,
     ) -> None:
         """Initialize ``MapDataset``.
 
@@ -504,136 +597,119 @@ class MapDataset(Generic[T_co]):
             parents (MapDataset[ElementTree] | RandomAccessDataSource[T_co] | Sequence[T_co] | Sequence[MapDataset[ElementTree]]):
                 Parent dataset(s) or underlying data source.
             selection_map (DatasetSelectionMap | None): Optional multi-parent index selection map.
-            _source_override (RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None):
-                Internal source override for derived datasets.
-            _operations_override (tuple[Operation[ElementTree, ElementTree], ...] | None):
-                Internal cumulative operations tuple override for derived datasets.
-            _local_ops_override (tuple[Operation[ElementTree, ElementTree], ...] | None):
-                Internal stage-local operations tuple for derived datasets.
-            _seed_override (int | None): Internal seed override for derived datasets.
-            _shuffled_override (bool | None): Internal shuffle flag override for derived datasets.
-            _slice_range_override (range | None): Internal slice range override for derived datasets.
-            _num_epochs_override (int | None): Internal epoch count override for derived datasets.
-            _step_kind (_DatasetStepKind | str): Stage evaluation kind.
-            _step_slice (range | None): Stage-local slice range when ``_step_kind`` is ``SLICE``.
-            _step_epochs (int): Stage-local repeat factor when ``_step_kind`` is ``REPEAT``.
-            _step_shuffle_seed (int | None): Stage-local shuffle seed when ``_step_kind`` is ``SHUFFLE``.
-            _reassemble_every_epoch (bool): Whether ``repeat`` increments epoch offset across epochs.
+            _stage (DatasetStage | None): Optional pre-constructed closed ``DatasetStage`` ADT witness.
+            _seed (int | None): Internal flat-lowering seed metadata.
+            _shuffled (bool): Internal flat-lowering shuffle flag.
+            _slice_range (range | None): Internal flat-lowering source slice range.
+            _num_epochs (int | None): Internal flat-lowering cumulative epoch count.
         """
-        self._seed: int | None = None
-        self._shuffled: bool = False
-        self._slice_range: range | None = None
-        self._num_epochs: int | None = 1
-        self.operations: tuple[Operation[ElementTree, ElementTree], ...] = ()
-        self._local_ops: tuple[Operation[ElementTree, ElementTree], ...] = ()
-        self._step_kind: _DatasetStepKind = _normalize_step_kind(_step_kind)
-        self._step_slice: range | None = _step_slice
-        self._step_epochs: int = _step_epochs
-        self._step_shuffle_seed: int | None = _step_shuffle_seed
-        self._reassemble_every_epoch: bool = _reassemble_every_epoch
+        self._seed: int | None = _seed
+        self._shuffled: bool = _shuffled
+        self._slice_range: range | None = _slice_range
+        self._num_epochs: int | None = _num_epochs
         self._selection_map: DatasetSelectionMap | None = selection_map
 
         if isinstance(parents, MapDataset):
             self.parents: tuple[MapDataset[ElementTree], ...] = (parents,)
             self._backing_source = parents._backing_source
-            self.operations = parents.operations
-            self._seed = parents._seed
-            self._shuffled = parents._shuffled
-            self._slice_range = parents._slice_range
-            self._num_epochs = parents._num_epochs
-            if self._step_kind is _DatasetStepKind.SOURCE:
-                self._step_kind = _DatasetStepKind.OPS
+            if _seed is None:
+                self._seed = parents._seed
+            if not _shuffled:
+                self._shuffled = parents._shuffled
+            if _slice_range is None:
+                self._slice_range = parents._slice_range
+            if _num_epochs == 1 and parents._num_epochs is not None:
+                self._num_epochs = parents._num_epochs
+            default_stage: DatasetStage = OpsStage(
+                parent=parents.stage,
+                local_ops=(),
+                cumulative_ops=parents.operations,
+                seed=self._seed,
+            )
         elif isinstance(parents, RandomAccessDataSource):
             self.parents = ()
             self._backing_source = parents
-        elif isinstance(parents, Sequence) and len(parents) > 0 and isinstance(parents[0], MapDataset):
+            epochs_val = raise_grain_boundary(
+                parse_epoch_count(self._num_epochs if self._num_epochs is not None else 1)
+            )
+            default_stage = SourceStage(source=parents, num_epochs=epochs_val, slice_range=self._slice_range)
+        elif len(parents) > 0 and isinstance(parents[0], MapDataset):
             parent_tuple = tuple(p for p in parents if isinstance(p, MapDataset))
             self.parents = parent_tuple
             first_parent = parent_tuple[0]
             self._backing_source = first_parent._backing_source
             if len(parent_tuple) > 1 or selection_map is not None:
-                self._step_kind = _DatasetStepKind.MIX
-                self._selection_map = (
+                resolved_sel = (
                     selection_map
                     if selection_map is not None
                     else DatasetSelectionMap(parent_lengths=[len(p) for p in parent_tuple])
                 )
+                self._selection_map = resolved_sel
+                default_stage = MixStage(
+                    parents=tuple(p.stage for p in parent_tuple),
+                    selection_map=resolved_sel,
+                )
             else:
-                self.operations = first_parent.operations
                 self._seed = first_parent._seed
                 self._shuffled = first_parent._shuffled
                 self._slice_range = first_parent._slice_range
                 self._num_epochs = first_parent._num_epochs
-                self._step_kind = _DatasetStepKind.OPS
+                default_stage = OpsStage(
+                    parent=first_parent.stage,
+                    local_ops=(),
+                    cumulative_ops=first_parent.operations,
+                    seed=self._seed,
+                )
         else:
             self.parents = ()
-            seq_items: list[T_co] = [
-                item for item in (parents if isinstance(parents, Sequence) else ()) if not isinstance(item, MapDataset)
-            ]
-            self._backing_source = InMemoryDataSource(seq_items)
+            seq_items: list[T_co] = [item for item in parents if not isinstance(item, MapDataset)]
+            in_mem_src: RandomAccessDataSource[ElementTree] = InMemoryDataSource(seq_items)
+            self._backing_source = in_mem_src
+            epochs_val = raise_grain_boundary(
+                parse_epoch_count(self._num_epochs if self._num_epochs is not None else 1)
+            )
+            default_stage = SourceStage(source=in_mem_src, num_epochs=epochs_val, slice_range=self._slice_range)
 
-        if _source_override is not None:
-            self._backing_source = _source_override
-        if _operations_override is not None:
-            self.operations = _operations_override
-        if _local_ops_override is not None:
-            self._local_ops = _local_ops_override
-        if _seed_override is not None:
-            self._seed = _seed_override
-        if _shuffled_override is not None:
-            self._shuffled = _shuffled_override
-        if _slice_range_override is not None:
-            self._slice_range = _slice_range_override
-        if _num_epochs_override is not None:
-            self._num_epochs = _num_epochs_override
+        self._stage: DatasetStage = _stage if _stage is not None else default_stage
+        self.operations: tuple[Operation[ElementTree, ElementTree], ...] = stage_cumulative_ops(self._stage)
 
-    def _clone_with(
+    @property
+    def stage(self) -> DatasetStage:
+        """Return the closed algebraic ``DatasetStage`` witness representing this dataset node.
+
+        Returns:
+            DatasetStage: Immutable stage sum-type node.
+        """
+        return self._stage
+
+    def _derive_stage(
         self,
+        new_stage: DatasetStage,
         *,
-        operations: tuple[Operation[ElementTree, ElementTree], ...] | None = None,
-        local_ops: tuple[Operation[ElementTree, ElementTree], ...] = (),
         seed: int | None = None,
         shuffled: bool | None = None,
         slice_range: range | None = None,
         num_epochs: int | None = None,
-        step_kind: _DatasetStepKind | str = _DatasetStepKind.OPS,
-        step_slice: range | None = None,
-        step_epochs: int = 1,
-        step_shuffle_seed: int | None = None,
-        reassemble_every_epoch: bool = True,
     ) -> MapDataset[T_out]:
-        """Construct a child ``MapDataset`` delegating through ``self`` as its parent.
+        """Construct a derived child ``MapDataset`` wrapping ``new_stage``.
 
         Args:
-            operations (tuple[Operation[ElementTree, ElementTree], ...] | None): Updated cumulative operations.
-            local_ops (tuple[Operation[ElementTree, ElementTree], ...]): Stage-local operations for this node.
-            seed (int | None): Updated RNG seed.
-            shuffled (bool | None): Updated shuffle flag.
-            slice_range (range | None): Updated index slice range.
-            num_epochs (int | None): Updated epoch repetition count.
-            step_kind (_DatasetStepKind | str): Stage evaluation kind for the new child node.
-            step_slice (range | None): Stage-local slice range.
-            step_epochs (int): Stage-local repeat factor.
-            step_shuffle_seed (int | None): Stage-local shuffle seed.
-            reassemble_every_epoch (bool): Whether ``repeat`` increments epoch offset across epochs.
+            new_stage (DatasetStage): Child algebraic ``DatasetStage`` witness.
+            seed (int | None): Optional updated RNG seed.
+            shuffled (bool | None): Optional updated shuffle flag.
+            slice_range (range | None): Optional updated collapsed source slice range.
+            num_epochs (int | None): Optional updated cumulative epoch count.
 
         Returns:
             MapDataset[T_out]: Derived child ``MapDataset``.
         """
         child: MapDataset[T_out] = MapDataset(
             self,
-            _source_override=self._backing_source,
-            _operations_override=operations if operations is not None else self.operations,
-            _local_ops_override=local_ops,
-            _seed_override=seed if seed is not None else self._seed,
-            _shuffled_override=shuffled if shuffled is not None else self._shuffled,
-            _slice_range_override=slice_range if slice_range is not None else self._slice_range,
-            _num_epochs_override=num_epochs if num_epochs is not None else self._num_epochs,
-            _step_kind=_normalize_step_kind(step_kind),
-            _step_slice=step_slice,
-            _step_epochs=step_epochs,
-            _step_shuffle_seed=step_shuffle_seed,
-            _reassemble_every_epoch=reassemble_every_epoch,
+            _stage=new_stage,
+            _seed=seed if seed is not None else self._seed,
+            _shuffled=shuffled if shuffled is not None else self._shuffled,
+            _slice_range=slice_range if slice_range is not None else self._slice_range,
+            _num_epochs=num_epochs if num_epochs is not None else self._num_epochs,
         )
         return child
 
@@ -689,7 +765,7 @@ class MapDataset(Generic[T_co]):
 
         Args:
             datasets (Sequence[MapDataset[T_co]]): Sequence of parent ``MapDataset`` objects.
-            weights (WeightsInputSpec | None): Optional sampling weights or ``zero_optax`` schedules per dataset.
+            weights (WeightsInputSpec | None): Optional sampling weights or schedules per dataset.
 
         Returns:
             MixedMapDataset[T_co]: Mixed ``MapDataset``.
@@ -731,17 +807,7 @@ class MapDataset(Generic[T_co]):
         Returns:
             int: Dataset length.
         """
-        if self._step_kind is _DatasetStepKind.SOURCE or not self.parents:
-            epochs = self._num_epochs if self._num_epochs is not None else 1
-            return self._base_len() * epochs
-        if self._step_kind is _DatasetStepKind.MIX and self._selection_map is not None:
-            return len(self._selection_map)
-        parent_len = len(self.parents[0])
-        if self._step_kind is _DatasetStepKind.SLICE and self._step_slice is not None:
-            return len(self._step_slice)
-        if self._step_kind is _DatasetStepKind.REPEAT:
-            return parent_len * self._step_epochs
-        return parent_len
+        return int(stage_length(self._stage))
 
     def _get_item_with_epoch(self, index: int, epoch_offset: int = 0) -> ElementTree:
         """Evaluate the element at ``index`` propagating ``epoch_offset`` for repeated shuffles.
@@ -753,45 +819,7 @@ class MapDataset(Generic[T_co]):
         Returns:
             ElementTree: Evaluated element (or ``None`` if filtered out).
         """
-        if self._step_kind is _DatasetStepKind.SOURCE or not self.parents:
-            return self._backing_source[index]
-        if self._step_kind is _DatasetStepKind.MIX and self._selection_map is not None:
-            parent_idx, elem_idx = self._selection_map[index]
-            return self.parents[parent_idx]._get_item_with_epoch(elem_idx, epoch_offset)
-
-        parent = self.parents[0]
-        if self._step_kind is _DatasetStepKind.SLICE and self._step_slice is not None:
-            mapped_idx = self._step_slice[index]
-            return parent._get_item_with_epoch(mapped_idx, epoch_offset)
-        if self._step_kind is _DatasetStepKind.REPEAT:
-            p_len = len(parent)
-            rep_epoch, pos_in_parent = divmod(index, p_len)
-            next_epoch_offset = (epoch_offset + rep_epoch) if self._reassemble_every_epoch else epoch_offset
-            return parent._get_item_with_epoch(pos_in_parent, next_epoch_offset)
-        if self._step_kind is _DatasetStepKind.SHUFFLE:
-            p_len = len(parent)
-            if p_len > 1:
-                base_seed = (
-                    self._step_shuffle_seed
-                    if self._step_shuffle_seed is not None
-                    else (self._seed if self._seed is not None else 0)
-                )
-                per_epoch_seed = (base_seed + epoch_offset) % (2**32)
-                shuffled_idx = index_shuffle(index, max_index=p_len - 1, seed=per_epoch_seed)
-            else:
-                shuffled_idx = index
-            return parent._get_item_with_epoch(shuffled_idx, epoch_offset)
-
-        raw_val = parent._get_item_with_epoch(index, epoch_offset)
-        if raw_val is None and any(isinstance(op, FilterOperation) for op in parent.operations):
-            return None
-        kept, transformed = _apply_single_index_operations(
-            raw_val,
-            index=index,
-            seed=self._seed,
-            operations=self._local_ops,
-        )
-        return transformed if kept else None
+        return raise_grain_boundary(evaluate_stage_at(self._stage, index=index, epoch_offset=epoch_offset))
 
     @overload
     def __getitem__(self, index: int) -> ElementTree:
@@ -823,18 +851,23 @@ class MapDataset(Generic[T_co]):
 
         Returns:
             ElementTree | MapDataset[T_co]: Transformed element at ``index`` or sliced ``MapDataset``.
-
-        Raises:
-            IndexError: If integer ``index`` is out of bounds.
         """
         if isinstance(index, SliceProtocol):
             return self.slice(index)
         total = len(self)
-        if index < 0:
-            index += total
-        if index < 0 or index >= total:
-            raise IndexError(f"MapDataset index {index} out of range for length {total}")
-        return self._get_item_with_epoch(index, epoch_offset=0)
+        resolved = index + total if index < 0 else index
+        if resolved < 0 or resolved >= total:
+            return raise_grain_boundary(
+                Err(
+                    IndexOutOfBoundsFault(
+                        container_name="MapDataset",
+                        index=resolved,
+                        length=total,
+                        message=f"MapDataset index {resolved} out of range for length {total}",
+                    )
+                )
+            )
+        return self._get_item_with_epoch(resolved, epoch_offset=0)
 
     def __iter__(self) -> DatasetIterator[T_co]:
         """Return an iterator over the dataset elements.
@@ -853,7 +886,16 @@ class MapDataset(Generic[T_co]):
         Returns:
             MapDataset[T_co]: Dataset with updated seed.
         """
-        return self._clone_with(seed=_resolve_seed_int(seed), step_kind="ops")
+        resolved = _resolve_seed_int(seed)
+        return self._derive_stage(
+            OpsStage(
+                parent=self._stage,
+                local_ops=(),
+                cumulative_ops=self.operations,
+                seed=resolved,
+            ),
+            seed=resolved,
+        )
 
     def shuffle(self, seed: SeedSpec | None = None) -> MapDataset[T_co]:
         """Return a shuffled view of the dataset.
@@ -865,11 +907,10 @@ class MapDataset(Generic[T_co]):
             MapDataset[T_co]: Shuffled dataset.
         """
         resolved = _resolve_seed_int(seed) if seed is not None else self._seed
-        return self._clone_with(
+        return self._derive_stage(
+            ShuffleStage(parent=self._stage, shuffle_seed=resolved),
             shuffled=True,
             seed=resolved,
-            step_kind="shuffle",
-            step_shuffle_seed=resolved,
         )
 
     def map(
@@ -892,10 +933,14 @@ class MapDataset(Generic[T_co]):
         op: Operation[ElementTree, ElementTree] = (
             transform if isinstance(transform, Operation) else MapOperation(transform)
         )
-        return self._clone_with(
-            operations=(*self.operations, op),
-            local_ops=(op,),
-            step_kind="ops",
+        cum_ops = (*self.operations, op)
+        return self._derive_stage(
+            OpsStage(
+                parent=self._stage,
+                local_ops=(op,),
+                cumulative_ops=cum_ops,
+                seed=self._seed,
+            )
         )
 
     def map_with_index(
@@ -918,10 +963,14 @@ class MapDataset(Generic[T_co]):
         op: Operation[ElementTree, ElementTree] = (
             transform if isinstance(transform, Operation) else MapWithIndexOperation(transform)
         )
-        return self._clone_with(
-            operations=(*self.operations, op),
-            local_ops=(op,),
-            step_kind="ops",
+        cum_ops = (*self.operations, op)
+        return self._derive_stage(
+            OpsStage(
+                parent=self._stage,
+                local_ops=(op,),
+                cumulative_ops=cum_ops,
+                seed=self._seed,
+            )
         )
 
     def random_map(
@@ -947,11 +996,15 @@ class MapDataset(Generic[T_co]):
             transform if isinstance(transform, Operation) else RandomMapOperation(transform)
         )
         resolved = _resolve_seed_int(seed) if seed is not None else self._seed
-        return self._clone_with(
-            operations=(*self.operations, op),
-            local_ops=(op,),
+        cum_ops = (*self.operations, op)
+        return self._derive_stage(
+            OpsStage(
+                parent=self._stage,
+                local_ops=(op,),
+                cumulative_ops=cum_ops,
+                seed=resolved,
+            ),
             seed=resolved,
-            step_kind="ops",
         )
 
     def filter(
@@ -976,12 +1029,18 @@ class MapDataset(Generic[T_co]):
             if isinstance(transform, Operation)
             else FilterOperation(transform, dataset_options=dataset_options)
         )
+        cum_ops = (*self.operations, op)
+        filt_stage = OpsStage(
+            parent=self._stage,
+            local_ops=(op,),
+            cumulative_ops=cum_ops,
+            seed=self._seed,
+            dataset_options=dataset_options,
+        )
         child: FilterDataset[T_co] = FilterDataset(
             self,
-            _operations_override=(*self.operations, op),
-            _local_ops_override=(op,),
-            _step_kind="ops",
             dataset_options=dataset_options,
+            _stage=filt_stage,
         )
         return child
 
@@ -1012,12 +1071,6 @@ class MapDataset(Generic[T_co]):
         )
         child: BatchDataset[T_out] = BatchDataset(
             self,
-            _source_override=self._backing_source,
-            _operations_override=(*self.operations, op),
-            _seed_override=self._seed,
-            _shuffled_override=self._shuffled,
-            _slice_range_override=self._slice_range,
-            _num_epochs_override=self._num_epochs,
             batch_size=batch_size,
             drop_remainder=drop_remainder,
             batch_op=op,
@@ -1046,10 +1099,13 @@ class MapDataset(Generic[T_co]):
             new_source_range: range | None = current_range[s0:s1:s2]
         else:
             new_source_range = self._slice_range
-        return self._clone_with(
+        return self._derive_stage(
+            SliceStage(
+                parent=self._stage,
+                step_slice=step_range,
+                collapsed_source_range=new_source_range,
+            ),
             slice_range=new_source_range,
-            step_kind="slice",
-            step_slice=step_range,
         )
 
     def repeat(
@@ -1067,13 +1123,16 @@ class MapDataset(Generic[T_co]):
         Returns:
             MapDataset[T_co]: Repeated ``MapDataset``.
         """
-        epochs = num_epochs if num_epochs is not None else 1
+        raw_epochs = num_epochs if num_epochs is not None else 1
+        validated_epochs: EpochCount = raise_grain_boundary(parse_epoch_count(raw_epochs))
         current_epochs = self._num_epochs if self._num_epochs is not None else 1
-        return self._clone_with(
-            num_epochs=current_epochs * epochs,
-            step_kind="repeat",
-            step_epochs=epochs,
-            reassemble_every_epoch=reassemble_every_epoch,
+        return self._derive_stage(
+            RepeatStage(
+                parent=self._stage,
+                step_epochs=validated_epochs,
+                reassemble_every_epoch=reassemble_every_epoch,
+            ),
+            num_epochs=current_epochs * int(validated_epochs),
         )
 
     def to_iter_dataset(
@@ -1120,7 +1179,11 @@ class MapDataset(Generic[T_co]):
 
 
 class FilterDataset(MapDataset[T_co]):
-    """``MapDataset`` subclass representing a filtered dataset stage."""
+    """``MapDataset`` subclass representing a filtered dataset stage.
+
+    Attributes:
+        dataset_options (DatasetOptions | None): Optional filter ratio warning/error threshold options.
+    """
 
     def __init__(
         self,
@@ -1129,9 +1192,7 @@ class FilterDataset(MapDataset[T_co]):
         ) = (),
         *,
         dataset_options: DatasetOptions | None = None,
-        _operations_override: tuple[Operation[ElementTree, ElementTree], ...] | None = None,
-        _local_ops_override: tuple[Operation[ElementTree, ElementTree], ...] | None = None,
-        _step_kind: _DatasetStepKind | str = _DatasetStepKind.OPS,
+        _stage: DatasetStage | None = None,
     ) -> None:
         """Initialize ``FilterDataset``.
 
@@ -1140,23 +1201,19 @@ class FilterDataset(MapDataset[T_co]):
                 Parent dataset or data source.
             dataset_options (DatasetOptions | None):
                 Optional ``DatasetOptions`` configuring filter drop threshold warnings and errors.
-            _operations_override (tuple[Operation[ElementTree, ElementTree], ...] | None):
-                Internal cumulative operations tuple override.
-            _local_ops_override (tuple[Operation[ElementTree, ElementTree], ...] | None):
-                Internal stage-local operations tuple override.
-            _step_kind (_DatasetStepKind | str): Stage evaluation kind.
+            _stage (DatasetStage | None): Optional pre-constructed ``OpsStage`` filter witness.
         """
-        super().__init__(
-            parents,
-            _operations_override=_operations_override,
-            _local_ops_override=_local_ops_override,
-            _step_kind=_step_kind,
-        )
+        super().__init__(parents, _stage=_stage)
         self.dataset_options = dataset_options
 
 
 class BatchDataset(MapDataset[T_co]):
-    """``MapDataset`` subclass representing a batched dataset stage."""
+    """``MapDataset`` subclass representing a batched dataset stage.
+
+    Attributes:
+        batch_size (int): Number of elements per batch.
+        drop_remainder (bool): Whether incomplete final batches are dropped.
+    """
 
     def __init__(
         self,
@@ -1167,12 +1224,6 @@ class BatchDataset(MapDataset[T_co]):
         batch_size: int = 1,
         drop_remainder: bool = False,
         batch_op: BatchOperation[ElementTree] | None = None,
-        _source_override: RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None = None,
-        _operations_override: tuple[Operation[ElementTree, ElementTree], ...] | None = None,
-        _seed_override: int | None = None,
-        _shuffled_override: bool | None = None,
-        _slice_range_override: range | None = None,
-        _num_epochs_override: int | None = None,
     ) -> None:
         """Initialize ``BatchDataset``.
 
@@ -1182,61 +1233,29 @@ class BatchDataset(MapDataset[T_co]):
             batch_size (int): Number of elements per batch.
             drop_remainder (bool): Whether to drop incomplete final batches.
             batch_op (BatchOperation[ElementTree] | None): Batch operation instance.
-            _source_override (RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None):
-                Internal source override.
-            _operations_override (tuple[Operation[ElementTree, ElementTree], ...] | None):
-                Internal operations override.
-            _seed_override (int | None): Internal seed override.
-            _shuffled_override (bool | None): Internal shuffle flag override.
-            _slice_range_override (range | None): Internal slice range override.
-            _num_epochs_override (int | None): Internal epoch count override.
         """
-        super().__init__(
-            parents,
-            _source_override=_source_override,
-            _operations_override=_operations_override,
-            _seed_override=_seed_override,
-            _shuffled_override=_shuffled_override,
-            _slice_range_override=_slice_range_override,
-            _num_epochs_override=_num_epochs_override,
-            _step_kind=_DatasetStepKind.BATCH,
+        validated_bs: PositiveInt = raise_grain_boundary(parse_positive_field("batch_size", batch_size))
+        resolved_op: BatchOperation[ElementTree] = (
+            batch_op if batch_op is not None else BatchOperation(int(validated_bs), drop_remainder)
         )
-        self.batch_size = batch_size
+        super().__init__(parents)
+        parent_stage: DatasetStage | None = self.parents[0].stage if self.parents else None
+        parent_ops = self.parents[0].operations if self.parents else ()
+        fb_len = as_non_negative_int(max(0, self._base_len()))
+        b_stage = BatchStage(
+            parent=parent_stage,
+            fallback_base_len=fb_len,
+            cumulative_ops=(*parent_ops, resolved_op),
+            batch_size=validated_bs,
+            drop_remainder=drop_remainder,
+            batch_op=resolved_op,
+        )
+        self._stage = b_stage
+        self.operations = b_stage.cumulative_ops
+        self.batch_size = int(validated_bs)
         self.drop_remainder = drop_remainder
-        self._batch_op: BatchOperation[ElementTree] = (
-            batch_op if batch_op is not None else BatchOperation(batch_size, drop_remainder)
-        )
+        self._batch_op: BatchOperation[ElementTree] = resolved_op
         self._compacted_cache: dict[int, list[ElementTree]] = {}
-
-    def _has_upstream_filter(self) -> bool:
-        """Return True if any upstream operation is a ``FilterOperation``.
-
-        Returns:
-            bool: True when upstream contains a filter stage.
-        """
-        return any(isinstance(op, FilterOperation) for op in self.operations)
-
-    def _compact_non_none_elements(self, epoch_offset: int = 0) -> list[ElementTree]:
-        """Collect and cache all non-None elements from the parent ``MapDataset`` for ``epoch_offset``.
-
-        Args:
-            epoch_offset (int): Upstream repeat epoch offset.
-
-        Returns:
-            list[ElementTree]: Filtered list of non-None parent elements.
-        """
-        cached = self._compacted_cache.get(epoch_offset)
-        if cached is not None:
-            return cached
-        parent = self.parents[0]
-        parent_len = len(parent)
-        items: list[ElementTree] = []
-        for idx in range(parent_len):
-            val = parent._get_item_with_epoch(idx, epoch_offset=epoch_offset)
-            if val is not None:
-                items.append(val)
-        self._compacted_cache[epoch_offset] = items
-        return items
 
     def __len__(self) -> int:
         """Return the number of batches in the dataset.
@@ -1244,17 +1263,7 @@ class BatchDataset(MapDataset[T_co]):
         Returns:
             int: Total batch count.
         """
-        if not self.parents:
-            parent_len = self._base_len()
-        elif self._has_upstream_filter():
-            parent_len = len(self._compact_non_none_elements(epoch_offset=0))
-        else:
-            parent_len = len(self.parents[0])
-        if parent_len == 0:
-            return 0
-        if self.drop_remainder:
-            return parent_len // self.batch_size
-        return (parent_len + self.batch_size - 1) // self.batch_size
+        return int(stage_length(self._stage, batch_cache=self._compacted_cache))
 
     def _get_item_with_epoch(self, index: int, epoch_offset: int = 0) -> ElementTree:
         """Evaluate the collated batch at ``index`` with ``epoch_offset``.
@@ -1266,21 +1275,14 @@ class BatchDataset(MapDataset[T_co]):
         Returns:
             ElementTree: Collated batch at ``index``.
         """
-        start_elem = index * self.batch_size
-        if self._has_upstream_filter():
-            compacted = self._compact_non_none_elements(epoch_offset=epoch_offset)
-            end_elem = min(start_elem + self.batch_size, len(compacted))
-            return self._batch_op._collate_tree(compacted[start_elem:end_elem])
-
-        if not self.parents:
-            return self._batch_op._collate_tree([])
-        parent = self.parents[0]
-        parent_len = len(parent)
-        end_elem = min(start_elem + self.batch_size, parent_len)
-        items: list[ElementTree] = [
-            parent._get_item_with_epoch(elem_idx, epoch_offset) for elem_idx in range(start_elem, end_elem)
-        ]
-        return self._batch_op._collate_tree(items)
+        return raise_grain_boundary(
+            evaluate_stage_at(
+                self._stage,
+                index=index,
+                epoch_offset=epoch_offset,
+                batch_cache=self._compacted_cache,
+            )
+        )
 
     @overload
     def __getitem__(self, index: int) -> ElementTree:
@@ -1312,18 +1314,23 @@ class BatchDataset(MapDataset[T_co]):
 
         Returns:
             ElementTree | MapDataset[T_co]: Collated batch at ``index`` or sliced dataset.
-
-        Raises:
-            IndexError: If ``index`` is out of bounds.
         """
         if isinstance(index, SliceProtocol):
             return self.slice(index)
         total_batches = len(self)
-        if index < 0:
-            index += total_batches
-        if index < 0 or index >= total_batches:
-            raise IndexError(f"BatchDataset index {index} out of range for {total_batches} batches")
-        return self._get_item_with_epoch(index, epoch_offset=0)
+        resolved = index + total_batches if index < 0 else index
+        if resolved < 0 or resolved >= total_batches:
+            return raise_grain_boundary(
+                Err(
+                    IndexOutOfBoundsFault(
+                        container_name="BatchDataset",
+                        index=resolved,
+                        length=total_batches,
+                        message=f"BatchDataset index {resolved} out of range for {total_batches} batches",
+                    )
+                )
+            )
+        return self._get_item_with_epoch(resolved, epoch_offset=0)
 
 
 Dataset = MapDataset
@@ -1408,7 +1415,7 @@ class _MapDatasetDataSource(RandomAccessDataSource[ElementTree]):
 
 
 def _extract_filter_dataset_options(ds: MapDataset[ElementTree]) -> DatasetOptions | None:
-    """Walk the ``MapDataset`` parent chain and return the most recent ``DatasetOptions`` if configured.
+    """Extract the nearest configured ``DatasetOptions`` from ``ds`` via ``extract_stage_filter_options``.
 
     Args:
         ds (MapDataset[ElementTree]): Dataset graph to inspect.
@@ -1416,15 +1423,9 @@ def _extract_filter_dataset_options(ds: MapDataset[ElementTree]) -> DatasetOptio
     Returns:
         DatasetOptions | None: Configured ``DatasetOptions`` or None.
     """
-    curr: MapDataset[ElementTree] | None = ds
-    while curr is not None:
-        if isinstance(curr, FilterDataset) and curr.dataset_options is not None:
-            return curr.dataset_options
-        for op in curr._local_ops:
-            if isinstance(op, FilterOperation) and op.dataset_options is not None:
-                return op.dataset_options
-        curr = curr.parents[0] if curr.parents else None
-    return None
+    if isinstance(ds, FilterDataset) and ds.dataset_options is not None:
+        return ds.dataset_options
+    return extract_stage_filter_options(ds.stage)
 
 
 def _needs_graph_evaluation(ds: MapDataset[ElementTree]) -> bool:
@@ -1436,47 +1437,21 @@ def _needs_graph_evaluation(ds: MapDataset[ElementTree]) -> bool:
     Returns:
         bool: True if ``ds`` has multi-parent mixing or non-standard stage ordering.
     """
-    chain: list[MapDataset[ElementTree]] = []
-    curr: MapDataset[ElementTree] | None = ds
-    while curr is not None:
-        if curr._step_kind is _DatasetStepKind.MIX:
-            return True
-        if curr._step_kind is _DatasetStepKind.REPEAT and not curr._reassemble_every_epoch:
-            return True
-        chain.append(curr)
-        curr = curr.parents[0] if curr.parents else None
-
-    chain.reverse()
-    seen_ops_or_batch = False
-    seen_shuffle = False
-    seen_repeat = False
-    for idx, node in enumerate(chain):
-        kind = node._step_kind
-        if kind is _DatasetStepKind.BATCH and idx < len(chain) - 1:
-            return True
-        if kind in (_DatasetStepKind.OPS, _DatasetStepKind.BATCH):
-            if node._local_ops or kind is _DatasetStepKind.BATCH:
-                seen_ops_or_batch = True
-                if any(isinstance(op, MapWithIndexOperation) for op in node._local_ops) and (
-                    seen_shuffle or seen_repeat
-                ):
-                    return True
-        elif kind is _DatasetStepKind.SHUFFLE:
-            if seen_ops_or_batch or seen_shuffle or seen_repeat:
-                return True
-            seen_shuffle = True
-        elif kind is _DatasetStepKind.REPEAT:
-            if seen_ops_or_batch or seen_repeat:
-                return True
-            seen_repeat = True
-        elif kind is _DatasetStepKind.SLICE:
-            if seen_ops_or_batch or seen_shuffle or seen_repeat:
-                return True
-    return False
+    return stage_needs_graph_evaluation(ds.stage)
 
 
 class IterDataset(Generic[T_co]):
-    """Iterable dataset supporting streaming transformations and checkpointing."""
+    """Iterable dataset supporting streaming transformations and checkpointing.
+
+    Attributes:
+        read_options (ReadOptions | None): Reader thread and prefetch buffer configuration.
+        allow_nones (bool): Whether ``None`` outputs from filter stages are preserved.
+        multiprocessing_options (MultiprocessingOptions | None): Worker pool options.
+        worker_init_fn (Callable[[int, int], None] | None): Optional worker initialization callback.
+        sequential_slice (bool): Whether workers read contiguous sequential slices.
+        dataset (MapDataset[T_co]): Backing ``MapDataset`` pipeline.
+        dl (DataLoader[ElementTree]): Lowered executable ``DataLoader``.
+    """
 
     def __init__(
         self,
@@ -1511,7 +1486,7 @@ class IterDataset(Generic[T_co]):
         elif isinstance(parents, IterDataset):
             source_iter_parent = parents
             self.dataset = parents._materialize_as_map_dataset()
-        elif isinstance(parents, Sequence) and len(parents) > 0:
+        elif len(parents) > 0:
             if len(parents) == 1:
                 first = parents[0]
                 if isinstance(first, MapDataset):
@@ -1739,7 +1714,7 @@ class IterDataset(Generic[T_co]):
 
         Args:
             datasets (Sequence[IterDataset[T_co] | MapDataset[T_co]]): Sequence of datasets to mix.
-            weights (WeightsInputSpec | None): Optional sampling weights or ``zero_optax`` schedules per dataset.
+            weights (WeightsInputSpec | None): Optional sampling weights or schedules per dataset.
 
         Returns:
             MixedIterDataset[T_co]: Mixed ``IterDataset``.
@@ -1829,7 +1804,11 @@ class IterDataset(Generic[T_co]):
 
 
 class MixedMapDataset(MapDataset[T_co]):
-    """``MapDataset`` mixing multiple parent ``MapDataset`` instances using static or ``zero_optax`` scheduled weights."""
+    """``MapDataset`` mixing multiple parent ``MapDataset`` instances using static or scheduled weights.
+
+    Attributes:
+        weights_spec (WeightsInputSpec | None): Configured static or scheduled mixing weights.
+    """
 
     def __init__(
         self,
@@ -1841,7 +1820,7 @@ class MixedMapDataset(MapDataset[T_co]):
 
         Args:
             parents (Sequence[MapDataset[T_co]]): Parent ``MapDataset`` instances to mix.
-            weights (WeightsInputSpec | None): Optional static weights, ``zero_optax`` schedules, or callable schedule.
+            weights (WeightsInputSpec | None): Optional static weights, schedules, or callable schedule.
             selection_map (DatasetSelectionMap | None): Optional explicit ``DatasetSelectionMap``.
         """
         self.weights_spec: WeightsInputSpec | None = weights
@@ -1864,7 +1843,11 @@ class MixedMapDataset(MapDataset[T_co]):
 
 
 class MixedIterDataset(IterDataset[T_co]):
-    """``IterDataset`` mixing multiple parent datasets using static or ``zero_optax`` scheduled weights."""
+    """``IterDataset`` mixing multiple parent datasets using static or scheduled weights.
+
+    Attributes:
+        weights_spec (WeightsInputSpec | None): Configured static or scheduled mixing weights.
+    """
 
     def __init__(
         self,
@@ -1875,7 +1858,7 @@ class MixedIterDataset(IterDataset[T_co]):
 
         Args:
             parents (Sequence[IterDataset[T_co] | MapDataset[T_co]]): Parent datasets to mix.
-            weights (WeightsInputSpec | None): Optional static weights, ``zero_optax`` schedules, or callable schedule.
+            weights (WeightsInputSpec | None): Optional static weights, schedules, or callable schedule.
         """
         self.weights_spec: WeightsInputSpec | None = weights
         map_datasets: list[MapDataset[T_co]] = [
@@ -1906,7 +1889,7 @@ class DatasetIterator(Generic[T_co]):
                 state=parents._dl_iter.get_state(),
                 validate_state=False,
             )
-        elif isinstance(parents, Sequence) and len(parents) > 0:
+        elif len(parents) > 0:
             first_iter = parents[0]
             self._dl_iter = DataLoaderIterator(
                 first_iter._dl_iter.data_loader,
@@ -1989,10 +1972,14 @@ def apply_transformations(
         transformations if isinstance(transformations, Sequence) else (transformations,)
     )
     normalized = tuple(normalize_operation(t) for t in specs)
-    return ds._clone_with(
-        operations=(*ds.operations, *normalized),
-        local_ops=normalized,
-        step_kind="ops",
+    cum_ops = (*ds.operations, *normalized)
+    return ds._derive_stage(
+        OpsStage(
+            parent=ds.stage,
+            local_ops=normalized,
+            cumulative_ops=cum_ops,
+            seed=ds._seed,
+        )
     )
 
 
@@ -2034,5 +2021,7 @@ __all__ = [
     "_extract_weight_float",
     "_needs_graph_evaluation",
     "apply_transformations",
+    "evaluate_weights_at_step_result",
+    "extract_weight_float_result",
     "get_element_spec",
 ]

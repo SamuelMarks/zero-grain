@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from absl.testing import absltest
-from absl.testing import parameterized
+from absl.testing import absltest, parameterized
+
 from zero_grain import python as record
 from zero_grain import python as samplers
 from zero_grain import python as sharding
@@ -642,7 +642,7 @@ class IndexSamplerTest(absltest.TestCase):
         )
         second_metadata = _get_all_metadata(second_sampler, sharding.NoSharding())
         self.assertEqual(len(first_metadata), len(second_metadata))
-        for m1, m2 in zip(first_metadata, second_metadata):
+        for m1, m2 in zip(first_metadata, second_metadata, strict=True):
             if m1.rng is not None and m2.rng is not None and m1.rng.random() != m2.rng.random():
                 self.fail("Metadata RNGs returned different floats.")
         self.assertEqual(_remove_rngs(first_metadata), _remove_rngs(second_metadata))

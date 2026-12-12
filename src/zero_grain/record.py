@@ -1,16 +1,25 @@
-"""Record and RecordMetadata data structures for zero-grain."""
+"""Record and RecordMetadata data structures and PyTreeNodeTypeclass witnesses for zero-grain."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import dataclasses
 import re
+from collections.abc import Sequence
 from typing import Generic
-from zero_grain._types import JaxArray, RNGGeneratorProtocol, T
+
 import zero_jax
+from ml_switcheroo_compiler.core.shape import IRAttrValue, OpValue
+from ml_switcheroo_compiler.tree_util import (
+    AuxData,
+    PyTreeNodeTypeclass,
+    register_pytree_node,
+)
+from ml_switcheroo_ir import is_non_bool_int
+from zero_chex._src.tree_util import register_custom_pytree_node
+
+from zero_grain._types import ElementTree, JaxArray, RNGGeneratorProtocol, T
 
 _MEM_ADDR_RE = re.compile(r" at 0x[0-9a-fA-F]+")
-_RECORD_PYTREES_REGISTERED: list[bool] = [False]
 
 
 @dataclasses.dataclass
@@ -27,10 +36,47 @@ class RecordMetadata:
     record_key: int | None = None
     rng: RNGGeneratorProtocol | None = None
 
-    def __post_init__(self) -> None:
-        """Ensure ``RecordMetadata`` and ``Record`` are registered with ``zero_chex`` on first instantiation."""
-        if not _RECORD_PYTREES_REGISTERED[0]:
-            register_record_pytrees()
+    def model_dump(self) -> dict[str, IRAttrValue]:
+        """Serialize scalar metadata fields into a structured ``IRAttrValue`` mapping.
+
+        Satisfies ``CompilerConfigProtocol`` so ``RecordMetadata`` participates directly
+        in ``ml_switcheroo_compiler.tree_util.PyTreeNodeTypeclass`` traversals.
+
+        Returns:
+            dict[str, IRAttrValue]: Mapping of ``index`` and ``record_key``.
+        """
+        return {"index": self.index, "record_key": self.record_key}
+
+    def tree_flatten(self) -> tuple[tuple[int | None, int | None], None]:
+        """Flatten ``RecordMetadata`` for ``zero_jax.tree_util``.
+
+        Returns:
+            tuple[tuple[int | None, int | None], None]: ``((index, record_key), None)``.
+        """
+        return (self.index, self.record_key), None
+
+    @classmethod
+    def tree_unflatten(
+        cls,
+        aux_data: None,
+        children: Sequence[int | None],
+    ) -> RecordMetadata:
+        """Reconstruct ``RecordMetadata`` for ``zero_jax.tree_util``.
+
+        Args:
+            aux_data (None): Unused auxiliary metadata.
+            children (Sequence[int | None]): Flattened ``(index, record_key)`` children.
+
+        Returns:
+            RecordMetadata: Reconstructed metadata instance.
+        """
+        del aux_data
+        raw_idx = children[0] if len(children) >= 1 else None
+        raw_key = children[1] if len(children) >= 2 else None
+        return cls(
+            index=int(raw_idx) if is_non_bool_int(raw_idx) else None,
+            record_key=int(raw_key) if is_non_bool_int(raw_key) else None,
+        )
 
     def remove_record_key(self) -> RecordMetadata:
         """Return a new ``RecordMetadata`` instance with ``record_key`` set to ``None``.
@@ -70,10 +116,177 @@ class Record(Generic[T]):
     metadata: RecordMetadata | None
     data: T
 
-    def __post_init__(self) -> None:
-        """Ensure ``RecordMetadata`` and ``Record`` are registered with ``zero_chex`` on first instantiation."""
-        if not _RECORD_PYTREES_REGISTERED[0]:
-            register_record_pytrees()
+    def model_dump(self) -> dict[str, IRAttrValue]:
+        """Serialize associated record metadata into an ``IRAttrValue`` mapping.
+
+        Satisfies ``CompilerConfigProtocol`` so ``Record`` participates directly
+        in ``ml_switcheroo_compiler.tree_util.PyTreeNodeTypeclass`` traversals.
+
+        Returns:
+            dict[str, IRAttrValue]: Metadata index and record key mapping.
+        """
+        if self.metadata is None:
+            return {"index": None, "record_key": None}
+        return self.metadata.model_dump()
+
+    def tree_flatten(self) -> tuple[tuple[T], RecordMetadata | None]:
+        """Flatten ``Record`` for ``zero_jax.tree_util``.
+
+        Returns:
+            tuple[tuple[T], RecordMetadata | None]: Child tuple ``(data,)`` and ``metadata`` aux data.
+        """
+        return (self.data,), self.metadata
+
+    @classmethod
+    def tree_unflatten(
+        cls,
+        aux_data: RecordMetadata | None,
+        children: Sequence[T],
+    ) -> Record[T | None]:
+        """Reconstruct ``Record`` for ``zero_jax.tree_util``.
+
+        Args:
+            aux_data (RecordMetadata | None): Preserved ``RecordMetadata``.
+            children (Sequence[T]): Single-element ``data`` sequence.
+
+        Returns:
+            Record[T | None]: Reconstructed ``Record`` instance.
+        """
+        payload: T | None = children[0] if children else None
+        return Record(metadata=aux_data, data=payload)
+
+
+def _compiler_flatten_record_metadata(meta: RecordMetadata) -> tuple[Sequence[OpValue], AuxData]:
+    """Flatten ``RecordMetadata`` for ``ml_switcheroo_compiler.tree_util.PyTreeNodeTypeclass``.
+
+    Args:
+        meta (RecordMetadata): Metadata instance to flatten.
+
+    Returns:
+        tuple[Sequence[OpValue], AuxData]: Child tuple ``(index, record_key)`` and field names aux tuple.
+    """
+    return (meta.index, meta.record_key), ("index", "record_key")
+
+
+def _compiler_unflatten_record_metadata(aux: AuxData, children: Sequence[OpValue]) -> RecordMetadata:
+    """Reconstruct ``RecordMetadata`` from ``aux`` and flattened ``children``.
+
+    Args:
+        aux (AuxData): Auxiliary field-name tuple.
+        children (Sequence[OpValue]): Flattened child values ``(index, record_key)``.
+
+    Returns:
+        RecordMetadata: Reconstructed ``RecordMetadata`` instance.
+    """
+    del aux
+    raw_idx = children[0] if len(children) >= 1 else None
+    raw_key = children[1] if len(children) >= 2 else None
+    return RecordMetadata(
+        index=int(raw_idx) if is_non_bool_int(raw_idx) else None,
+        record_key=int(raw_key) if is_non_bool_int(raw_key) else None,
+    )
+
+
+def _encode_meta_aux(meta: RecordMetadata | None) -> AuxData:
+    """Encode optional ``RecordMetadata`` indices into hashable ``AuxData``.
+
+    Args:
+        meta (RecordMetadata | None): Record metadata to encode.
+
+    Returns:
+        AuxData: Encoded tuple ``(has_meta, has_idx, idx_val, has_key, key_val)`` or ``None``.
+    """
+    if meta is None:
+        return None
+    has_idx = 1 if meta.index is not None else 0
+    idx_val = meta.index if meta.index is not None else 0
+    has_key = 1 if meta.record_key is not None else 0
+    key_val = meta.record_key if meta.record_key is not None else 0
+    return ("record_meta", has_idx, idx_val, has_key, key_val)
+
+
+def _decode_meta_aux(aux: AuxData) -> RecordMetadata | None:
+    """Decode ``RecordMetadata`` from ``AuxData`` produced by ``_encode_meta_aux``.
+
+    Args:
+        aux (AuxData): Encoded auxiliary tuple or ``None``.
+
+    Returns:
+        RecordMetadata | None: Decoded ``RecordMetadata`` or ``None``.
+    """
+    if isinstance(aux, tuple) and len(aux) == 5 and aux[0] == "record_meta":
+        has_idx = aux[1]
+        idx_val = aux[2]
+        has_key = aux[3]
+        key_val = aux[4]
+        return RecordMetadata(
+            index=int(idx_val) if has_idx == 1 and is_non_bool_int(idx_val) else None,
+            record_key=int(key_val) if has_key == 1 and is_non_bool_int(key_val) else None,
+        )
+    return None
+
+
+def _to_op_value_child(val: ElementTree) -> OpValue:
+    """Project an ``ElementTree`` payload into a ``ml_switcheroo_compiler`` ``OpValue`` child.
+
+    Args:
+        val (ElementTree): Candidate ``Record.data`` payload.
+
+    Returns:
+        OpValue: Compiler-compatible ``OpValue`` leaf or container.
+    """
+    if isinstance(val, (int, float, bool, str, bytes, complex, type(None))):
+        return val
+    if isinstance(val, JaxArray):
+        from ml_switcheroo_ir import Ok
+
+        from zero_grain._types import JAX_COMPILER_TENSOR_ISO
+
+        iso_res = JAX_COMPILER_TENSOR_ISO.to_target(val)
+        return iso_res.value if isinstance(iso_res, Ok) else None
+    return None
+
+
+def _from_op_value_child(val: OpValue) -> ElementTree:
+    """Project a reconstructed ``OpValue`` child back into an ``ElementTree`` payload.
+
+    Args:
+        val (OpValue): Reconstructed child value from ``tree_util``.
+
+    Returns:
+        ElementTree: ``ElementTree`` leaf or tensor.
+    """
+    from zero_grain._types import CompilerTensor
+
+    if isinstance(val, (int, float, bool, str, bytes, complex, type(None), CompilerTensor)):
+        return val
+    return None
+
+
+def _compiler_flatten_record(rec: Record[ElementTree]) -> tuple[Sequence[OpValue], AuxData]:
+    """Flatten ``Record`` for ``ml_switcheroo_compiler.tree_util.PyTreeNodeTypeclass``.
+
+    Args:
+        rec (Record[ElementTree]): ``Record`` instance to flatten.
+
+    Returns:
+        tuple[Sequence[OpValue], AuxData]: Single-element child sequence and encoded metadata ``AuxData``.
+    """
+    return (_to_op_value_child(rec.data),), _encode_meta_aux(rec.metadata)
+
+
+def _compiler_unflatten_record(aux: AuxData, children: Sequence[OpValue]) -> Record[ElementTree]:
+    """Reconstruct ``Record`` from encoded metadata ``aux`` and child sequence ``children``.
+
+    Args:
+        aux (AuxData): Encoded ``RecordMetadata`` auxiliary tuple or ``None``.
+        children (Sequence[OpValue]): Single-element payload sequence.
+
+    Returns:
+        Record[ElementTree]: Reconstructed ``Record`` instance.
+    """
+    payload: ElementTree = _from_op_value_child(children[0]) if children else None
+    return Record(metadata=_decode_meta_aux(aux), data=payload)
 
 
 def _chex_flatten_record_metadata(
@@ -105,7 +318,7 @@ def _chex_unflatten_record_metadata(
     Returns:
         RecordMetadata: Reconstructed ``RecordMetadata`` instance.
     """
-    mapped = dict(zip(field_names, field_values))
+    mapped = dict(zip(field_names, field_values, strict=False))
     raw_idx = mapped.get("index")
     raw_key = mapped.get("record_key")
     return RecordMetadata(
@@ -149,12 +362,36 @@ def _chex_unflatten_record(
     return Record(metadata=None, data=first_val)
 
 
-def register_record_pytrees() -> None:
-    """Register ``RecordMetadata`` and ``Record`` with ``zero_chex`` and ``zero_jax.tree_util``."""
-    import zero_optax as _zero_optax  # noqa: F401
-    from zero_chex._src.tree_util import register_custom_pytree_node
+RECORD_METADATA_PYTREE_TYPECLASS: PyTreeNodeTypeclass[RecordMetadata] = register_pytree_node(
+    RecordMetadata,
+    _compiler_flatten_record_metadata,
+    _compiler_unflatten_record_metadata,
+)
 
-    _RECORD_PYTREES_REGISTERED[0] = True
+RECORD_PYTREE_TYPECLASS: PyTreeNodeTypeclass[Record[ElementTree]] = register_pytree_node(
+    Record,
+    _compiler_flatten_record,
+    _compiler_unflatten_record,
+)
+
+
+def register_record_pytrees() -> tuple[PyTreeNodeTypeclass[RecordMetadata], PyTreeNodeTypeclass[Record[ElementTree]]]:
+    """Register ``RecordMetadata`` and ``Record`` across ``ml_switcheroo_compiler``, ``zero_chex``, and ``zero_jax``.
+
+    Returns:
+        tuple[PyTreeNodeTypeclass[RecordMetadata], PyTreeNodeTypeclass[Record[ElementTree]]]:
+            Registered ``PyTreeNodeTypeclass`` witnesses for ``RecordMetadata`` and ``Record``.
+    """
+    meta_witness = register_pytree_node(
+        RecordMetadata,
+        _compiler_flatten_record_metadata,
+        _compiler_unflatten_record_metadata,
+    )
+    rec_witness: PyTreeNodeTypeclass[Record[ElementTree]] = register_pytree_node(
+        Record,
+        _compiler_flatten_record,
+        _compiler_unflatten_record,
+    )
     register_custom_pytree_node(
         RecordMetadata,
         lambda node: _chex_flatten_record_metadata(node if isinstance(node, RecordMetadata) else None),
@@ -171,31 +408,17 @@ def register_record_pytrees() -> None:
             [v if isinstance(v, (int, float, bool, str, JaxArray)) else None for v in vals],
         ),
     )
-    zero_jax.tree_util.register_dataclass(
-        RecordMetadata,
-        data_fields=("index", "record_key"),
-        meta_fields=("rng",),
-    )
-    zero_jax.tree_util.register_dataclass(
-        Record,
-        data_fields=("data",),
-        meta_fields=("metadata",),
-    )
+    zero_jax.tree_util.register_pytree_node_class(RecordMetadata)
+    zero_jax.tree_util.register_pytree_node_class(Record)
+    return meta_witness, rec_witness
 
 
-zero_jax.tree_util.register_dataclass(
-    RecordMetadata,
-    data_fields=("index", "record_key"),
-    meta_fields=("rng",),
-)
-zero_jax.tree_util.register_dataclass(
-    Record,
-    data_fields=("data",),
-    meta_fields=("metadata",),
-)
+register_record_pytrees()
 
 
 __all__ = [
+    "RECORD_METADATA_PYTREE_TYPECLASS",
+    "RECORD_PYTREE_TYPECLASS",
     "Record",
     "RecordMetadata",
     "_chex_flatten_record",

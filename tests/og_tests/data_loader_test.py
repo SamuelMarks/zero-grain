@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import functools
+import pathlib
+import platform
+import sys
+
 # Copyright 2023 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,18 +20,14 @@ from __future__ import annotations
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 from collections.abc import Iterator, Sequence
-import functools
-import pathlib
-import platform
-import sys
 
+import numpy as np
+import parameterized
 from absl import flags
 from absl.testing import absltest
 from absl.testing import parameterized as absl_parameterized
-import numpy as np
-import parameterized
+
 from zero_grain import python as batch
 from zero_grain import python as data_loader_lib
 from zero_grain import python as options
@@ -36,22 +37,24 @@ from zero_grain import python as shared_memory_array
 from zero_grain import python as transforms
 from zero_grain._types import ElementTree, RNGGeneratorProtocol
 from zero_grain.data_loader import TransformationSpec
-from zero_grain.python import ArrayRecordDataSource
-from zero_grain.python import BatchOperation
-from zero_grain.python import FilterOperation
-from zero_grain.python import MapOperation
-from zero_grain.python import RangeDataSource
-from zero_grain.python import SharedMemoryDataSource
-from zero_grain.python import assert_equal_output_after_checkpoint
+from zero_grain.python import (
+    ArrayRecordDataSource,
+    BatchOperation,
+    FilterOperation,
+    MapOperation,
+    RangeDataSource,
+    SharedMemoryDataSource,
+    assert_equal_output_after_checkpoint,
+)
 
 FLAGS = flags.FLAGS
 
 
 def setup_module() -> None:
     """Set up the module for testing."""
-    from zero_grain import python as grain  # pylint: disable=g-import-not-at-top
+    import importlib.resources
 
-    srcdir = pathlib.Path(grain.__file__).parents[1] / "_src" / "python"
+    srcdir = pathlib.Path(str(importlib.resources.files("zero_grain.python"))).resolve().parent / "_src" / "python"
     FLAGS["test_srcdir"].parse(str(srcdir))
 
 
@@ -207,7 +210,11 @@ class ExitingTransform(transforms.Map[ElementTree, ElementTree]):
 
 
 class DuplicateElementFlatMap(transforms.FlatMap[ElementTree, ElementTree]):
-    """FlatMap transform duplicating each element ``max_fan_out`` times."""
+    """FlatMap transform duplicating each element ``max_fan_out`` times.
+
+    Attributes:
+        max_fan_out (int): Number of duplicates yielded per input element.
+    """
 
     max_fan_out: int = 7
 
@@ -279,7 +286,11 @@ class CopyNumPyArrayToSharedMemoryTest(absltest.TestCase):
     ]
 )
 class DataLoaderTest(absl_parameterized.TestCase):
-    """Test class for data loader."""
+    """Test class for data loader.
+
+    Attributes:
+        num_threads_per_worker (int | None): Parameterized worker read thread count.
+    """
 
     num_threads_per_worker: int | None
 

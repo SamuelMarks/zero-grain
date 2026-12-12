@@ -3,10 +3,134 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+
+from ml_switcheroo_ir import (
+    Err,
+    Invalid,
+    NonEmpty,
+    Ok,
+    PositiveInt,
+    Result,
+    Valid,
+    Validation,
+    collect_unit_validations_ne,
+    invalid_one,
+)
+
+from zero_grain._errors import (
+    GrainDomainError,
+    IndexOutOfBoundsFault,
+    SamplerConfigurationFault,
+)
+from zero_grain._exceptions import raise_grain_boundary, raise_grain_validation_boundary
+from zero_grain._identifiers import (
+    EpochCount,
+    parse_epoch_count,
+    parse_positive_field,
+    parse_seed_u32,
+)
 from zero_grain._rng import _resolve_seed_int, derive_rng, index_shuffle
-from zero_grain._types import ArrayProtocol, ElementTree, FlaxRngStream, FlaxRngs, SeedSpec
+from zero_grain._types import ArrayProtocol, ElementTree, FlaxRngs, FlaxRngStream, SeedSpec
 from zero_grain.record import RecordMetadata
 from zero_grain.sharding import NoSharding, ShardOptions, even_split
+
+
+def _unit_check(
+    res: Result[GrainDomainError, PositiveInt | EpochCount | int | None],
+) -> Validation[NonEmpty[GrainDomainError], None]:
+    """Convert a ``Result`` into a unit ``Validation`` for applicative error accumulation.
+
+    Args:
+        res (Result[GrainDomainError, PositiveInt | EpochCount | int | None]):
+            Candidate scalar parsing result.
+
+    Returns:
+        Validation[NonEmpty[GrainDomainError], None]: ``Valid(None)`` or ``Invalid(NonEmpty)``.
+    """
+    if isinstance(res, Err):
+        return invalid_one(res.error)
+    return Valid(None)
+
+
+def validate_sequential_sampler_pure(
+    num_records: int,
+    num_epochs: int | None,
+) -> Validation[NonEmpty[GrainDomainError], None]:
+    """Applicatively validate ``SequentialSampler`` configuration parameters.
+
+    Args:
+        num_records (int): Total number of records in a single epoch.
+        num_epochs (int | None): Optional number of epochs.
+
+    Returns:
+        Validation[NonEmpty[GrainDomainError], None]: ``Valid(None)`` or accumulated ``Invalid``.
+    """
+    checks: list[Validation[NonEmpty[GrainDomainError], None]] = [
+        _unit_check(parse_positive_field("num_records", num_records)),
+    ]
+    if num_epochs is not None:
+        checks.append(_unit_check(parse_epoch_count(num_epochs)))
+    return collect_unit_validations_ne(checks)
+
+
+def _resolve_index_sampler_seed_pure(
+    seed: SeedSpec | ElementTree | None,
+) -> Result[GrainDomainError, int | None]:
+    """Validate and resolve an ``IndexSampler`` ``seed`` specification purely into ``Result``.
+
+    Args:
+        seed (SeedSpec | ElementTree | None): Integer seed, PRNGKey array, Flax ``Rngs``, or ``None``.
+
+    Returns:
+        Result[GrainDomainError, int | None]: ``Ok(resolved_int_or_none)`` or ``Err``.
+    """
+    if seed is None:
+        return Ok(None)
+    if isinstance(seed, (ArrayProtocol, FlaxRngs, FlaxRngStream)):
+        return Ok(_resolve_seed_int(seed))
+    if not isinstance(seed, int) or isinstance(seed, bool):
+        return Err(
+            SamplerConfigurationFault(
+                sampler_name="IndexSampler",
+                field_name="seed",
+                detail="seed must be an integer",
+                is_type_error=True,
+            )
+        )
+    parsed_u32 = parse_seed_u32(seed)
+    if isinstance(parsed_u32, Err):
+        return parsed_u32
+    return Ok(int(parsed_u32.value))
+
+
+def validate_index_sampler_pure(
+    num_records: int,
+    num_epochs: int | None,
+    seed: SeedSpec | ElementTree | None,
+) -> Validation[NonEmpty[GrainDomainError], int | None]:
+    """Applicatively validate ``IndexSampler`` arguments and return the resolved integer seed.
+
+    Args:
+        num_records (int): Number of records in a single epoch.
+        num_epochs (int | None): Optional number of epochs.
+        seed (SeedSpec | ElementTree | None): Optional seed or PRNG key specification.
+
+    Returns:
+        Validation[NonEmpty[GrainDomainError], int | None]:
+            ``Valid(seed_or_none)`` or ``Invalid(NonEmpty[GrainDomainError])``.
+    """
+    seed_res = _resolve_index_sampler_seed_pure(seed)
+    checks: list[Validation[NonEmpty[GrainDomainError], None]] = [
+        _unit_check(parse_positive_field("num_records", num_records)),
+    ]
+    if num_epochs is not None:
+        checks.append(_unit_check(parse_epoch_count(num_epochs)))
+    checks.append(_unit_check(seed_res))
+    combined = collect_unit_validations_ne(checks)
+    if isinstance(combined, Invalid):
+        return Invalid(combined.errors)
+    resolved_val = seed_res.value if isinstance(seed_res, Ok) else None
+    return Valid(resolved_val)
 
 
 class Sampler:
@@ -38,11 +162,17 @@ class Sampler:
 
         Returns:
             RecordMetadata: Metadata for ``index``.
-
-        Raises:
-            IndexError: Always raised on the base empty ``Sampler``.
         """
-        raise IndexError(f"Sampler index {index} out of bounds")
+        return raise_grain_boundary(
+            Err(
+                IndexOutOfBoundsFault(
+                    container_name="Sampler",
+                    index=index,
+                    length=0,
+                    message=f"Sampler index {index} out of bounds",
+                )
+            )
+        )
 
     def __iter__(self) -> Iterator[RecordMetadata]:
         """Iterate over all ``RecordMetadata`` items in this sampler's shard.
@@ -54,7 +184,14 @@ class Sampler:
 
 
 class SequentialSampler(Sampler):
-    """Sampler emitting records in sequential order without shuffling."""
+    """Sampler emitting records in sequential order without shuffling.
+
+    Attributes:
+        num_records (int): Total number of records in a single epoch.
+        shard_options (ShardOptions): Active shard partition configuration.
+        num_epochs (int | None): Optional epoch repetition count.
+        seed (int | None): Optional resolved integer seed.
+    """
 
     def __init__(
         self,
@@ -70,15 +207,9 @@ class SequentialSampler(Sampler):
             shard_options (ShardOptions | None): Sharding configuration across processes.
             num_epochs (int | None): Optional number of epochs to iterate (defaults to 1 if None).
             seed (SeedSpec | None): Optional seed, ``PRNGKey``, ``Rngs``, or ``RngStream`` for RNG attachment.
-
-        Raises:
-            ValueError: If ``num_records <= 0`` or ``num_epochs <= 0``.
         """
         super().__init__()
-        if num_records <= 0:
-            raise ValueError(f"num_records must be positive, got {num_records}")
-        if num_epochs is not None and num_epochs <= 0:
-            raise ValueError(f"num_epochs must be positive, got {num_epochs}")
+        raise_grain_validation_boundary(validate_sequential_sampler_pure(num_records, num_epochs))
         self.num_records = num_records
         self.shard_options: ShardOptions = shard_options if shard_options is not None else NoSharding()
         self.num_epochs = num_epochs
@@ -106,12 +237,18 @@ class SequentialSampler(Sampler):
 
         Returns:
             RecordMetadata: Metadata containing ``index``, ``record_key``, and optional ``rng``.
-
-        Raises:
-            IndexError: If ``index < 0`` or ``index >= len(self)``.
         """
         if index < 0 or index >= self._max_index:
-            raise IndexError(f"RecordMetadata index {index} is out of bounds for size {self._max_index}")
+            return raise_grain_boundary(
+                Err(
+                    IndexOutOfBoundsFault(
+                        container_name="SequentialSampler",
+                        index=index,
+                        length=self._max_index,
+                        message=f"RecordMetadata index {index} is out of bounds for size {self._max_index}",
+                    )
+                )
+            )
         rng = derive_rng(self.seed, index) if self.seed is not None else None
         return RecordMetadata(index=index, record_key=index % self.num_records, rng=rng)
 
@@ -137,7 +274,15 @@ class SequentialSampler(Sampler):
 
 
 class IndexSampler(Sampler):
-    """Sampler supporting multi-epoch iteration, sharding, and seeded shuffling."""
+    """Sampler supporting multi-epoch iteration, sharding, and seeded shuffling.
+
+    Attributes:
+        num_records (int): Number of records in a single epoch.
+        shard_options (ShardOptions): Active shard partition configuration.
+        shuffle (bool): Whether record keys are shuffled per epoch.
+        num_epochs (int | None): Optional epoch count.
+        seed (int | None): Optional validated 32-bit unsigned integer seed.
+    """
 
     def __init__(
         self,
@@ -155,26 +300,9 @@ class IndexSampler(Sampler):
             shuffle (bool): Whether to shuffle record keys within each epoch.
             num_epochs (int | None): Optional number of epochs (None for 1 epoch).
             seed (SeedSpec | ElementTree | None): Integer seed, ``PRNGKey``, ``Rngs``, or ``RngStream``.
-
-        Raises:
-            ValueError: If ``num_records <= 0``, ``num_epochs <= 0``, or ``seed`` is outside ``[0, 2**32)``.
-            TypeError: If ``seed`` is not an integer or supported PRNG key object.
         """
         super().__init__()
-        if num_records <= 0:
-            raise ValueError(f"num_records must be positive, got {num_records}")
-        if num_epochs is not None and num_epochs <= 0:
-            raise ValueError(f"num_epochs must be positive, got {num_epochs}")
-        validated_seed: int | None = None
-        if seed is not None:
-            if isinstance(seed, (ArrayProtocol, FlaxRngs, FlaxRngStream)):
-                validated_seed = _resolve_seed_int(seed)
-            elif not isinstance(seed, int) or isinstance(seed, bool):
-                raise TypeError("seed must be an integer")
-            else:
-                if seed < 0 or seed >= 2**32:
-                    raise ValueError("seed must be a 32-bit unsigned integer in [0, 2**32)")
-                validated_seed = seed
+        validated_seed = raise_grain_validation_boundary(validate_index_sampler_pure(num_records, num_epochs, seed))
         self.num_records = num_records
         self.shard_options: ShardOptions = shard_options if shard_options is not None else NoSharding()
         self.shuffle = shuffle
@@ -209,16 +337,31 @@ class IndexSampler(Sampler):
 
         Returns:
             RecordMetadata: Metadata containing ``index``, ``record_key``, and unique ``rng``.
-
-        Raises:
-            IndexError: If ``index < 0`` or ``index >= len(self)``.
         """
         if index < 0 or index >= self._max_index:
-            raise IndexError(f"IndexSampler index {index} out of bounds for max_index {self._max_index}")
+            return raise_grain_boundary(
+                Err(
+                    IndexOutOfBoundsFault(
+                        container_name="IndexSampler",
+                        index=index,
+                        length=self._max_index,
+                        message=f"IndexSampler index {index} out of bounds for max_index {self._max_index}",
+                    )
+                )
+            )
 
         shard_step = index // self.shard_options.shard_count
         if self._shard_len == 0:
-            raise IndexError(f"Empty shard for index {index}")
+            return raise_grain_boundary(
+                Err(
+                    IndexOutOfBoundsFault(
+                        container_name="IndexSampler",
+                        index=index,
+                        length=0,
+                        message=f"Empty shard for index {index}",
+                    )
+                )
+            )
 
         if self.shuffle:
             epoch, index_in_epoch = divmod(shard_step, self._shard_len)
@@ -270,4 +413,6 @@ __all__ = [
     "IndexSampler",
     "Sampler",
     "SequentialSampler",
+    "validate_index_sampler_pure",
+    "validate_sequential_sampler_pure",
 ]

@@ -1,16 +1,30 @@
-"""AST-based static typing and anti-reflection linter for zero-grain."""
+#!/usr/bin/env python3
+"""AST-based static typing and anti-reflection linter entry point for zero-grain."""
 
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path[:0] = [str(Path.cwd())]
 
-import sys
-from scripts.check_typing_discipline import main
+from scripts.check_typing_discipline import main as _check_typing_main  # noqa: E402
 
 __all__ = ["main"]
 
 
-_CLI_RESULT: int | None = sys.exit(main()) if __name__ == "__main__" else None
+def main(argv: Sequence[str] | None = None) -> int:
+    """Delegate static typing and anti-reflection verification to ``check_typing_discipline.main``.
+
+    Args:
+        argv (Sequence[str] | None): Optional CLI arguments specifying target paths.
+
+    Returns:
+        int: Zero if compliant, or 1 if any violations are found.
+    """
+    return _check_typing_main(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

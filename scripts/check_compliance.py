@@ -1,44 +1,167 @@
 #!/usr/bin/env python3
-"""Script to check semantic plan, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.5 compliance for zero-grain."""
+"""Verify semantic plan, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.9 compliance for zero-grain."""
 
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping, Sequence
 import importlib
 import json
-from pathlib import Path
 import re
 import sys
-from typing import Union
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TypeAlias, Union
 
-SnapshotScalar = Union[str, int, float, bool, None]
-SnapshotValue = Union[SnapshotScalar, Sequence["SnapshotValue"], Mapping[str, "SnapshotValue"]]
+from ml_ecosystem_snapshots import (
+    COMPLIANCE_REPORT_MONOID,
+    FILE_COMPLIANCE_MONOID,
+    SNAPSHOT_DOMAIN_ERROR_PRETTY,
+    SNAPSHOT_ENVELOPE_JSON_CODEC,
+    ComplianceReport,
+    DeterministicSnapshotPhase,
+    EnvelopeAndHydratedPhase,
+    ProvenSnapshot,
+    audit_module_sources,
+    extract_snapshot,
+    prove_envelope_valid,
+    upgrade_to_deterministic,
+    upgrade_to_hydrated,
+)
+from ml_ecosystem_snapshots.frameworks.grain import collect_grain_api
+from ml_ecosystem_snapshots.models import JsonValue as SnapshotJsonValue
+from ml_ecosystem_snapshots.models import SnapshotEnvelope
+from ml_switcheroo_ir import Err, Invalid, Ok, Result, Valid
+from ml_switcheroo_ir.schema.ghost import ExtendedGhostRef, GhostRef
 
-DEFAULT_V005_SNAPSHOT_PATH = Path("snapshots/grain_v0.2.2.json")
-V005_RELEASE_TAG_URL = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/tag/v0.0.5"
+SnapshotScalar: TypeAlias = Union[str, int, float, bool, None]
+SnapshotValue: TypeAlias = Union[SnapshotScalar, Sequence["SnapshotValue"], Mapping[str, "SnapshotValue"]]
+
+DEFAULT_V009_SNAPSHOT_PATH = Path("snapshots/grain_v0.2.2.json")
+DEFAULT_V005_SNAPSHOT_PATH = DEFAULT_V009_SNAPSHOT_PATH
+V009_RELEASE_TAG_URL = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/tag/v0.0.9"
 
 
-def _load_v005_snapshot(
-    snapshot_path: Path = DEFAULT_V005_SNAPSHOT_PATH,
-) -> SnapshotValue:
-    """Load the v0.0.5 Grain snapshot from ``snapshot_path`` or ``ml-ecosystem-snapshots``.
+def _certify_snapshot_envelope(
+    envelope: SnapshotEnvelope,
+) -> Result[str, ProvenSnapshot[DeterministicSnapshotPhase]]:
+    """Advance ``envelope`` through ``prove_envelope_valid -> upgrade_to_hydrated -> upgrade_to_deterministic``.
 
     Args:
-        snapshot_path (Path): Local path to check before gathering from the
-            ``ml-ecosystem-snapshots`` v0.0.5 release package for the default path.
+        envelope (SnapshotEnvelope): Candidate v2.0.0 snapshot envelope.
 
     Returns:
-        SnapshotValue: Parsed snapshot payload, or ``None`` if ``snapshot_path`` is missing.
+        Result[str, ProvenSnapshot[DeterministicSnapshotPhase]]:
+            ``Ok(ProvenSnapshot[DeterministicSnapshotPhase])`` or ``Err(formatted_reason)``.
+    """
+    env_val = prove_envelope_valid(envelope)
+    if isinstance(env_val, Invalid):
+        rendered = "; ".join(SNAPSHOT_DOMAIN_ERROR_PRETTY.render(e) for e in env_val.errors.to_tuple())
+        return Err(rendered)
+    hyd_val = upgrade_to_hydrated(env_val.value)
+    if isinstance(hyd_val, Invalid):
+        rendered = "; ".join(SNAPSHOT_DOMAIN_ERROR_PRETTY.render(e) for e in hyd_val.errors.to_tuple())
+        return Err(rendered)
+    det_val = upgrade_to_deterministic(hyd_val.value)
+    if isinstance(det_val, Invalid):
+        rendered = "; ".join(SNAPSHOT_DOMAIN_ERROR_PRETTY.render(e) for e in det_val.errors.to_tuple())
+        return Err(rendered)
+    return Ok(det_val.value)
+
+
+def build_proven_grain_v009_snapshot() -> Result[str, ProvenSnapshot[DeterministicSnapshotPhase]]:
+    """Build and prove the canonical ``v0.0.9`` Grain ``ProvenSnapshot[DeterministicSnapshotPhase]``.
+
+    Attempts ``extract_snapshot('grain')`` first and falls back offline to
+    ``collect_grain_api()`` wrapped in a v2.0.0 ``SnapshotEnvelope``, then advances
+    the witness through ``prove_envelope_valid -> upgrade_to_hydrated -> upgrade_to_deterministic``.
+
+    Returns:
+        Result[str, ProvenSnapshot[DeterministicSnapshotPhase]]:
+            ``Ok(ProvenSnapshot[DeterministicSnapshotPhase])`` or ``Err(formatted_reason)``.
+    """
+    live_res = extract_snapshot("grain")
+    if isinstance(live_res, Ok):
+        certified_live = _certify_snapshot_envelope(live_res.value.envelope)
+        if isinstance(certified_live, Ok):
+            return certified_live
+
+    offline_items: list[dict[str, SnapshotJsonValue] | ExtendedGhostRef | GhostRef] = list(collect_grain_api())
+    offline_envelope = SnapshotEnvelope(
+        schema_version="2.0.0",
+        target="grain",
+        version="0.2.16.dev20260112",
+        categories={"array": offline_items},
+    )
+    return _certify_snapshot_envelope(offline_envelope)
+
+
+def audit_sources_with_v009_monoids(
+    src_root: Path,
+    proven_snapshot: ProvenSnapshot[EnvelopeAndHydratedPhase],
+) -> Result[str, ComplianceReport]:
+    """Audit Python module sources under ``src_root`` via ``audit_module_sources`` and compliance monoids.
+
+    Exercises ``FILE_COMPLIANCE_MONOID`` and ``COMPLIANCE_REPORT_MONOID`` across all modules
+    in ``src_root`` without executing dynamic imports.
+
+    Args:
+        src_root (Path): Root package directory to audit.
+        proven_snapshot (ProvenSnapshot[EnvelopeAndHydratedPhase]): Validated and hydrated snapshot witness.
+
+    Returns:
+        Result[str, ComplianceReport]: ``Ok(ComplianceReport)`` or ``Err(formatted_errors)``.
+    """
+    _ = FILE_COMPLIANCE_MONOID.empty()
+    if not src_root.is_dir():
+        return Ok(COMPLIANCE_REPORT_MONOID.empty())
+    sources: dict[str, str] = {}
+    for py_file in sorted(src_root.rglob("*.py")):
+        rel = py_file.relative_to(src_root)
+        if rel.name == "__init__.py":
+            mod_name = (
+                "zero_grain" if rel.parent == Path(".") else "zero_grain." + rel.parent.as_posix().replace("/", ".")
+            )
+        else:
+            mod_name = "zero_grain." + rel.with_suffix("").as_posix().replace("/", ".")
+        sources[mod_name] = py_file.read_text(encoding="utf-8")
+
+    audit_val = audit_module_sources(sources, proven_snapshot, target_prefix="zero_grain")
+    if isinstance(audit_val, Invalid):
+        rendered = "; ".join(SNAPSHOT_DOMAIN_ERROR_PRETTY.render(e) for e in audit_val.errors.to_tuple())
+        return Err(rendered)
+    combined = COMPLIANCE_REPORT_MONOID.combine(COMPLIANCE_REPORT_MONOID.empty(), audit_val.value)
+    return Ok(combined)
+
+
+def _load_snapshot_payload(
+    snapshot_path: Path = DEFAULT_V009_SNAPSHOT_PATH,
+) -> SnapshotValue:
+    """Load a Grain snapshot payload from ``snapshot_path`` or ``ml-ecosystem-snapshots`` v0.0.9.
+
+    Args:
+        snapshot_path (Path): Local path to inspect before building the v0.0.9 ``ProvenSnapshot``.
+
+    Returns:
+        SnapshotValue: Parsed snapshot payload, or ``None`` if a non-default ``snapshot_path`` is missing.
     """
     if snapshot_path.is_file():
-        loaded: SnapshotValue = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        raw_text = snapshot_path.read_text(encoding="utf-8")
+        loaded: SnapshotValue = json.loads(raw_text)
+        decoded = SNAPSHOT_ENVELOPE_JSON_CODEC.decode(json.loads(raw_text))
+        if isinstance(decoded, Ok):
+            env_val = prove_envelope_valid(decoded.value)
+            if isinstance(env_val, Valid):
+                hyd_val = upgrade_to_hydrated(env_val.value)
+                if isinstance(hyd_val, Valid):
+                    wire: SnapshotValue = json.loads(json.dumps(hyd_val.value.to_wire_dict()))
+                    return wire
         return loaded
-    if snapshot_path != DEFAULT_V005_SNAPSHOT_PATH:
+    if snapshot_path != DEFAULT_V009_SNAPSHOT_PATH:
         return None
-    from ml_ecosystem_snapshots.api import extract_snapshot
-
-    extracted: SnapshotValue = json.loads(json.dumps(extract_snapshot("grain")))
+    proven_res = build_proven_grain_v009_snapshot()
+    if isinstance(proven_res, Err):
+        return None
+    extracted: SnapshotValue = json.loads(json.dumps(proven_res.value.to_wire_dict()))
     return extracted
 
 
@@ -137,7 +260,7 @@ def _parse_function_params(
         vararg = fn_node.args.vararg
         result.append((vararg.arg, "VAR_POSITIONAL", False, vararg.annotation is not None))
 
-    for kw_arg, kw_def in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults):
+    for kw_arg, kw_def in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults, strict=False):
         result.append((kw_arg.arg, "KEYWORD_ONLY", kw_def is not None, kw_arg.annotation is not None))
 
     if fn_node.args.kwarg is not None:
@@ -212,35 +335,46 @@ def _collect_codebase_surface(
     return all_top_defs, all_methods, namespace_exports
 
 
-def verify_snapshot_v005(
-    snapshot_path: Path = DEFAULT_V005_SNAPSHOT_PATH,
+def verify_snapshot_v009(
+    snapshot_path: Path = DEFAULT_V009_SNAPSHOT_PATH,
     todo_plan_path: Path | None = Path("TODO_PLAN.md"),
     src_root: Path = Path("src/zero_grain"),
     *,
     strict_all: bool = False,
 ) -> tuple[int, int, list[str]]:
-    """Validate ``zero_grain`` against ``ml-ecosystem-snapshots`` v0.0.5 (``grain_v0.2.2.json``).
+    """Validate ``zero_grain`` against ``ml-ecosystem-snapshots`` v0.0.9 ``ProvenSnapshot``.
 
-    Verifies that every required endpoint (or every endpoint not still unchecked in ``todo_plan_path``
-    when ``strict_all`` is False) exists across both ``grain.*`` and ``grain.python.*`` aliases and
-    implements at a minimum all required parameters, parameter annotations, and docstrings.
+    Verifies that every required endpoint exists across ``grain.*`` and ``grain.python.*``
+    aliases, implements all required parameters with explicit annotations and docstrings,
+    and passes pure ``audit_module_sources`` AST extraction via ``FILE_COMPLIANCE_MONOID``
+    and ``COMPLIANCE_REPORT_MONOID``.
 
     Args:
-        snapshot_path (Path): Path to the v0.0.5 Grain snapshot JSON file.
+        snapshot_path (Path): Path to an explicit Grain snapshot JSON file or default v0.0.9 path.
         todo_plan_path (Path | None): Optional path to ``TODO_PLAN.md`` for tracking pending items.
         src_root (Path): Root source directory of ``zero_grain``.
-        strict_all (bool): If True, ignore ``todo_plan_path`` and require 100% of v0.0.5 endpoints now.
+        strict_all (bool): If True, ignore ``todo_plan_path`` and require 100% of endpoints now.
 
     Returns:
         tuple[int, int, list[str]]: ``(compliant_count, total_count, violation_messages)``.
     """
-    raw_data = _load_v005_snapshot(snapshot_path)
+    raw_data = _load_snapshot_payload(snapshot_path)
     if raw_data is None:
         return 0, 0, [f"Snapshot file not found: {snapshot_path}"]
 
+    if snapshot_path == DEFAULT_V009_SNAPSHOT_PATH and src_root.is_dir():
+        proven_res = build_proven_grain_v009_snapshot()
+        if isinstance(proven_res, Ok):
+            audit_res = audit_sources_with_v009_monoids(src_root, proven_res.value)
+            if isinstance(audit_res, Err):
+                return 0, 0, [f"AST compliance audit failed: {audit_res.error}"]
+
     categories = raw_data.get("categories", {}) if isinstance(raw_data, Mapping) else {}
-    raw_entries = categories.get("array", []) if isinstance(categories, Mapping) else []
-    entries = raw_entries if isinstance(raw_entries, list) else []
+    entries: list[SnapshotValue] = []
+    if isinstance(categories, Mapping):
+        for cat_items in categories.values():
+            if isinstance(cat_items, Sequence) and not isinstance(cat_items, (str, bytes)):
+                entries.extend(cat_items)
 
     unchecked = set() if strict_all or todo_plan_path is None else parse_todo_plan_unchecked(todo_plan_path)
     top_defs, class_methods, ns_exports = _collect_codebase_surface(src_root)
@@ -269,16 +403,42 @@ def verify_snapshot_v005(
     return compliant, total, violations
 
 
+def verify_snapshot_v005(
+    snapshot_path: Path = DEFAULT_V005_SNAPSHOT_PATH,
+    todo_plan_path: Path | None = Path("TODO_PLAN.md"),
+    src_root: Path = Path("src/zero_grain"),
+    *,
+    strict_all: bool = False,
+) -> tuple[int, int, list[str]]:
+    """Backward-compatible alias forwarding to ``verify_snapshot_v009``.
+
+    Args:
+        snapshot_path (Path): Path to the Grain snapshot JSON file.
+        todo_plan_path (Path | None): Optional path to ``TODO_PLAN.md``.
+        src_root (Path): Root source directory of ``zero_grain``.
+        strict_all (bool): Whether to require 100% of endpoints regardless of ``TODO_PLAN.md``.
+
+    Returns:
+        tuple[int, int, list[str]]: ``(compliant_count, total_count, violation_messages)``.
+    """
+    return verify_snapshot_v009(
+        snapshot_path=snapshot_path,
+        todo_plan_path=todo_plan_path,
+        src_root=src_root,
+        strict_all=strict_all,
+    )
+
+
 def _verify_single_snapshot_entry(
     item: Mapping[str, SnapshotValue],
     top_defs: Mapping[str, tuple[str, list[tuple[str, str, bool, bool]], str]],
     class_methods: Mapping[tuple[str, str], tuple[list[tuple[str, str, bool, bool]], str]],
     ns_exports: Mapping[str, set[str]],
 ) -> list[str]:
-    """Verify a single v0.0.5 snapshot entry against the AST-extracted codebase surface.
+    """Verify a single snapshot entry against the AST-extracted codebase surface.
 
     Args:
-        item (Mapping[str, SnapshotValue]): Snapshot entry dictionary from ``grain_v0.2.2.json``.
+        item (Mapping[str, SnapshotValue]): Snapshot entry dictionary.
         top_defs (Mapping[str, tuple[str, list[tuple[str, str, bool, bool]], str]]): Top-level AST definitions.
         class_methods (Mapping[tuple[str, str], tuple[list[tuple[str, str, bool, bool]], str]]): Class method AST definitions.
         ns_exports (Mapping[str, set[str]]): Exported symbol sets per namespace.
@@ -290,9 +450,14 @@ def _verify_single_snapshot_entry(
     api_path = str(item.get("api_path", ""))
     name = str(item.get("name", ""))
     expected_params = item.get("params", [])
-    param_list = expected_params if isinstance(expected_params, list) else []
+    param_list: Sequence[SnapshotValue] = (
+        expected_params
+        if isinstance(expected_params, Sequence) and not isinstance(expected_params, (str, bytes))
+        else ()
+    )
 
-    path_parts = api_path.split(".")
+    normalized_path = "grain." + api_path[len("grain.python.") :] if api_path.startswith("grain.python.") else api_path
+    path_parts = normalized_path.split(".")
     is_class_method = "." in name or (len(path_parts) == 3 and path_parts[1] not in ("python", "experimental"))
 
     if is_class_method:
@@ -309,7 +474,7 @@ def _verify_single_snapshot_entry(
             errors.append(f"{api_path}: Missing symbol '{name}' in zero_grain")
             return errors
         _, actual_params, doc = top_defs[name]
-        if api_path.startswith("grain.experimental."):
+        if normalized_path.startswith("grain.experimental."):
             if name not in ns_exports.get("grain.experimental", set()):
                 errors.append(f"{api_path}: Symbol '{name}' not exported in zero_grain.experimental")
         else:
@@ -396,21 +561,21 @@ def check_plan(plan_path: Path = Path("SEMANTIC_PLAN.md"), *, fix: bool = False)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for semantic and v0.0.5 snapshot compliance verification.
+    """CLI entry point for semantic and v0.0.9 snapshot compliance verification.
 
     Args:
-        argv (Sequence[str] | None): Optional CLI arguments specifying ``[--fix] [--strict-v005] [--snapshot=PATH] [plan_path]``.
+        argv (Sequence[str] | None): Optional CLI arguments specifying ``[--fix] [--strict-v009|--strict-v005] [--snapshot=PATH] [plan_path]``.
 
     Returns:
         int: Exit status code.
     """
     args = list(argv) if argv is not None else sys.argv[1:]
     fix = "--fix" in args
-    strict_all = "--strict-v005" in args
-    snapshot_path = DEFAULT_V005_SNAPSHOT_PATH
+    strict_all = "--strict-v009" in args or "--strict-v005" in args
+    snapshot_path = DEFAULT_V009_SNAPSHOT_PATH
     filtered: list[str] = []
     for a in args:
-        if a in ("--fix", "--strict-v005"):
+        if a in ("--fix", "--strict-v009", "--strict-v005"):
             continue
         if a.startswith("--snapshot="):
             snapshot_path = Path(a.split("=", 1)[1])
@@ -422,13 +587,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return check_plan(target, fix=fix)
 
     plan_rc = check_plan(Path("SEMANTIC_PLAN.md"), fix=fix)
-    compliant, total, violations = verify_snapshot_v005(snapshot_path=snapshot_path, strict_all=strict_all)
+    compliant, total, violations = verify_snapshot_v009(snapshot_path=snapshot_path, strict_all=strict_all)
     if violations:
-        print(f"Snapshot v0.0.5 Compliance Failed ({compliant}/{total}):")
+        print(f"Snapshot v0.0.9 Compliance Failed ({compliant}/{total}):")
         for v in violations:
             print(f"  - {v}")
         return 1
-    print(f"Snapshot v0.0.5 Compliance Verified ({compliant}/{total} endpoints valid).")
+    print(f"Snapshot v0.0.9 Compliance Verified ({compliant}/{total} endpoints valid).")
     return plan_rc
 
 

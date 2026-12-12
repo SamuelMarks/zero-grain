@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
+import re
+
 # Copyright 2023 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,25 +18,24 @@ from __future__ import annotations
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 from collections.abc import Sequence
-import dataclasses
-import re
 from typing import NamedTuple
 
-from absl.testing import absltest
-from absl.testing import parameterized
 import numpy as np
+from absl.testing import absltest, parameterized
+
 from zero_grain import python as record
 from zero_grain._types import ElementTree, RNGGeneratorProtocol, T_in
-from zero_grain.python import BatchOperation
-from zero_grain.python import FilterOperation
-from zero_grain.python import MapOperation
-from zero_grain.python import RandomMapOperation
+from zero_grain.python import BatchOperation, FilterOperation, MapOperation, RandomMapOperation
 
 
 class _PointTuple(NamedTuple):
-    """Typed NamedTuple used in ``test_batch_named_tuples``."""
+    """Typed NamedTuple used in ``test_batch_named_tuples``.
+
+    Attributes:
+        x (int | np.ndarray): X coordinate or batched array.
+        y (str | np.ndarray): Y label or batched array.
+    """
 
     x: int | np.ndarray
     y: str | np.ndarray
@@ -54,7 +56,7 @@ class OperationsTest(parameterized.TestCase):
             expected (Sequence[record.Record[ElementTree]]): Expected output record list.
         """
         self.assertEqual(len(actual), len(expected))
-        for a, b in zip(actual, expected):
+        for a, b in zip(actual, expected, strict=True):
             if a.metadata is not None:
                 a.metadata.rng = None
             if b.metadata is not None:
@@ -342,7 +344,7 @@ class OperationsTest(parameterized.TestCase):
             record.Record(record.RecordMetadata(index=1, record_key=3), 2.0),
             record.Record(record.RecordMetadata(index=2, record_key=2), int(np.int32(3))),
             record.Record(record.RecordMetadata(index=3, record_key=1), int(np.int64(4))),
-            record.Record(record.RecordMetadata(index=4, record_key=0), float(5.0)),
+            record.Record(record.RecordMetadata(index=4, record_key=0), 5.0),
         ]
         batch_operation: BatchOperation[int | float] = BatchOperation(batch_size=2)
         expected_output_data: list[record.Record[ElementTree]] = [
@@ -396,7 +398,11 @@ class OperationsTest(parameterized.TestCase):
 
         @dataclasses.dataclass
         class UnSupportedType:
-            """Un supported type."""
+            """Unsupported leaf dataclass used in ``test_batch_unsupported_type``.
+
+            Attributes:
+                some_value (int): Sample integer field.
+            """
 
             some_value: int
 

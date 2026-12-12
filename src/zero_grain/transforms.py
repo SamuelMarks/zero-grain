@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from typing import Generic
+
+from zero_grain._exceptions import raise_grain_boundary
+from zero_grain._identifiers import parse_positive_field
 from zero_grain._types import ElementTree, RNGGeneratorProtocol, T_in, T_out
 
 
@@ -181,6 +184,7 @@ class Batch(Transformation, Generic[T_in, T_out]):
         batch_size (int): Number of elements per batch.
         drop_remainder (bool): Whether to drop a final batch smaller than ``batch_size``.
         batch_fn (Callable[[Sequence[T_in]], T_out] | None): Optional custom collation function.
+        as_jax_array (bool): Whether to stack leaves directly into ``zero_jax.numpy.ndarray``.
     """
 
     def __init__(
@@ -198,14 +202,10 @@ class Batch(Transformation, Generic[T_in, T_out]):
             drop_remainder (bool): Whether to drop trailing incomplete batches.
             batch_fn (Callable[[Sequence[T_in]], T_out] | None): Custom batching callable.
             as_jax_array (bool): Whether to stack leaves directly into ``zero_jax.numpy.ndarray`` tensors.
-
-        Raises:
-            ValueError: If ``batch_size <= 0``.
         """
         super().__init__()
-        if batch_size <= 0:
-            raise ValueError(f"batch_size must be positive, got {batch_size}")
-        self.batch_size = batch_size
+        validated_bs = raise_grain_boundary(parse_positive_field("batch_size", batch_size))
+        self.batch_size = int(validated_bs)
         self.drop_remainder = drop_remainder
         self.batch_fn = batch_fn
         self.as_jax_array = as_jax_array

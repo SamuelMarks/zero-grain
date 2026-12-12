@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from absl.testing import absltest
 import numpy as np
+from absl.testing import absltest
+
 from zero_grain import python as record
 
 

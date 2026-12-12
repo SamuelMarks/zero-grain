@@ -5,6 +5,28 @@ from __future__ import annotations
 import dataclasses
 import logging
 import sys
+
+from ml_switcheroo_ir import (
+    Err,
+    NonEmpty,
+    NonNegativeInt,
+    Ok,
+    PositiveInt,
+    Result,
+    Valid,
+    Validation,
+    collect_unit_validations_ne,
+    invalid_one,
+)
+
+from zero_grain._errors import FilterThresholdExceededFault, GrainDomainError
+from zero_grain._exceptions import raise_grain_boundary, raise_grain_validation_boundary
+from zero_grain._identifiers import (
+    UnitIntervalRatio,
+    parse_non_negative_field,
+    parse_positive_field,
+    parse_unit_interval_ratio,
+)
 from zero_grain._types import AbslLoggingModuleProtocol
 
 
@@ -20,6 +42,145 @@ def _emit_warning(msg: str) -> None:
         absl_logging.warning(msg)
 
 
+def _result_to_unit_validation(
+    res: Result[GrainDomainError, NonNegativeInt | PositiveInt | UnitIntervalRatio],
+) -> Validation[NonEmpty[GrainDomainError], None]:
+    """Lift a scalar ``Result`` into a unit ``Validation[NonEmpty[GrainDomainError], None]``.
+
+    Args:
+        res (Result[GrainDomainError, NonNegativeInt | PositiveInt | UnitIntervalRatio]):
+            Pure smart-constructor result.
+
+    Returns:
+        Validation[NonEmpty[GrainDomainError], None]: ``Valid(None)`` or ``Invalid(NonEmpty)``.
+    """
+    if isinstance(res, Err):
+        return invalid_one(res.error)
+    return Valid(None)
+
+
+def validate_read_options_pure(
+    num_threads: int,
+    prefetch_buffer_size: int,
+) -> Validation[NonEmpty[GrainDomainError], None]:
+    """Applicatively validate ``ReadOptions`` fields without raising exceptions.
+
+    Args:
+        num_threads (int): Candidate reader thread count.
+        prefetch_buffer_size (int): Candidate per-worker prefetch buffer capacity.
+
+    Returns:
+        Validation[NonEmpty[GrainDomainError], None]: ``Valid(None)`` or accumulated ``Invalid``.
+    """
+    threads_res = parse_non_negative_field("num_threads", num_threads, reason="num_threads must be non-negative")
+    buf_res = parse_non_negative_field(
+        "prefetch_buffer_size",
+        prefetch_buffer_size,
+        reason="prefetch_buffer_size must be non-negative",
+    )
+    return collect_unit_validations_ne(
+        (
+            _result_to_unit_validation(threads_res),
+            _result_to_unit_validation(buf_res),
+        )
+    )
+
+
+def validate_multiprocessing_options_pure(
+    num_workers: int,
+    per_worker_buffer_size: int,
+) -> Validation[NonEmpty[GrainDomainError], None]:
+    """Applicatively validate ``MultiprocessingOptions`` fields without raising exceptions.
+
+    Args:
+        num_workers (int): Candidate worker process count.
+        per_worker_buffer_size (int): Candidate per-worker output buffer size.
+
+    Returns:
+        Validation[NonEmpty[GrainDomainError], None]: ``Valid(None)`` or accumulated ``Invalid``.
+    """
+    workers_res = parse_non_negative_field("num_workers", num_workers, reason="num_workers must be non-negative")
+    buf_res = parse_positive_field(
+        "per_worker_buffer_size",
+        per_worker_buffer_size,
+        reason="per_worker_buffer_size must be at least 1",
+    )
+    return collect_unit_validations_ne(
+        (
+            _result_to_unit_validation(workers_res),
+            _result_to_unit_validation(buf_res),
+        )
+    )
+
+
+def validate_dataset_options_pure(
+    filter_warn_threshold_ratio: float | None,
+    filter_raise_threshold_ratio: float | None,
+) -> Validation[NonEmpty[GrainDomainError], None]:
+    """Applicatively validate ``DatasetOptions`` filter threshold ratios in ``[0.0, 1.0]``.
+
+    Args:
+        filter_warn_threshold_ratio (float | None): Optional filter warning threshold ratio.
+        filter_raise_threshold_ratio (float | None): Optional filter error threshold ratio.
+
+    Returns:
+        Validation[NonEmpty[GrainDomainError], None]: ``Valid(None)`` or accumulated ``Invalid``.
+    """
+    checks: list[Validation[NonEmpty[GrainDomainError], None]] = []
+    if filter_warn_threshold_ratio is not None:
+        checks.append(
+            _result_to_unit_validation(
+                parse_unit_interval_ratio("filter_warn_threshold_ratio", filter_warn_threshold_ratio)
+            )
+        )
+    if filter_raise_threshold_ratio is not None:
+        checks.append(
+            _result_to_unit_validation(
+                parse_unit_interval_ratio("filter_raise_threshold_ratio", filter_raise_threshold_ratio)
+            )
+        )
+    return collect_unit_validations_ne(checks)
+
+
+def evaluate_filter_ratio_pure(
+    total_seen: int,
+    total_filtered: int,
+    filter_warn_threshold_ratio: float | None,
+    filter_raise_threshold_ratio: float | None,
+) -> Result[GrainDomainError, str | None]:
+    """Evaluate observed filter drop ratio purely into ``Ok(optional_warning_message)`` or ``Err``.
+
+    Args:
+        total_seen (int): Total number of candidate records evaluated.
+        total_filtered (int): Number of candidate records dropped by the filter.
+        filter_warn_threshold_ratio (float | None): Optional warning threshold in ``[0.0, 1.0]``.
+        filter_raise_threshold_ratio (float | None): Optional error threshold in ``[0.0, 1.0]``.
+
+    Returns:
+        Result[GrainDomainError, str | None]:
+            ``Err(FilterThresholdExceededFault)`` if raise threshold is met, ``Ok(warning)`` if warn
+            threshold is met, else ``Ok(None)``.
+    """
+    if total_seen <= 0:
+        return Ok(None)
+    ratio = total_filtered / total_seen
+    if filter_raise_threshold_ratio is not None and ratio >= filter_raise_threshold_ratio:
+        return Err(
+            FilterThresholdExceededFault(
+                observed_ratio=ratio,
+                total_filtered=total_filtered,
+                total_seen=total_seen,
+                threshold=filter_raise_threshold_ratio,
+            )
+        )
+    if filter_warn_threshold_ratio is not None and ratio >= filter_warn_threshold_ratio:
+        return Ok(
+            f"Filtered ratio {ratio:.2f} ({total_filtered}/{total_seen}) reached or exceeded "
+            f"filter_warn_threshold_ratio={filter_warn_threshold_ratio}"
+        )
+    return Ok(None)
+
+
 @dataclasses.dataclass
 class ReadOptions:
     """Options controlling multithreaded reading and prefetching from a data source.
@@ -33,15 +194,8 @@ class ReadOptions:
     prefetch_buffer_size: int = 500
 
     def __post_init__(self) -> None:
-        """Validate ``num_threads`` and ``prefetch_buffer_size`` after initialization.
-
-        Raises:
-            ValueError: If ``num_threads < 0`` or ``prefetch_buffer_size < 0``.
-        """
-        if self.num_threads < 0:
-            raise ValueError("num_threads must be non-negative")
-        if self.prefetch_buffer_size < 0:
-            raise ValueError("prefetch_buffer_size must be non-negative")
+        """Validate ``num_threads`` and ``prefetch_buffer_size`` after initialization."""
+        raise_grain_validation_boundary(validate_read_options_pure(self.num_threads, self.prefetch_buffer_size))
         if 0 < self.prefetch_buffer_size < self.num_threads:
             msg = f"prefetch_buffer_size={self.prefetch_buffer_size} is smaller than num_threads={self.num_threads}"
             _emit_warning(msg)
@@ -62,15 +216,10 @@ class MultiprocessingOptions:
     enable_profiling: bool = False
 
     def __post_init__(self) -> None:
-        """Validate ``num_workers`` and ``per_worker_buffer_size`` after initialization.
-
-        Raises:
-            ValueError: If ``num_workers < 0`` or ``per_worker_buffer_size < 1``.
-        """
-        if self.num_workers < 0:
-            raise ValueError("num_workers must be non-negative")
-        if self.per_worker_buffer_size < 1:
-            raise ValueError("per_worker_buffer_size must be at least 1")
+        """Validate ``num_workers`` and ``per_worker_buffer_size`` after initialization."""
+        raise_grain_validation_boundary(
+            validate_multiprocessing_options_pure(self.num_workers, self.per_worker_buffer_size)
+        )
 
 
 @dataclasses.dataclass
@@ -86,19 +235,10 @@ class DatasetOptions:
     filter_raise_threshold_ratio: float | None = 1.0
 
     def __post_init__(self) -> None:
-        """Validate filter warning and error threshold ratios.
-
-        Raises:
-            ValueError: If a specified ratio is outside ``[0.0, 1.0]``.
-        """
-        if self.filter_warn_threshold_ratio is not None and not (0.0 <= self.filter_warn_threshold_ratio <= 1.0):
-            raise ValueError(
-                f"filter_warn_threshold_ratio must be in [0.0, 1.0], got {self.filter_warn_threshold_ratio}"
-            )
-        if self.filter_raise_threshold_ratio is not None and not (0.0 <= self.filter_raise_threshold_ratio <= 1.0):
-            raise ValueError(
-                f"filter_raise_threshold_ratio must be in [0.0, 1.0], got {self.filter_raise_threshold_ratio}"
-            )
+        """Validate filter warning and error threshold ratios."""
+        raise_grain_validation_boundary(
+            validate_dataset_options_pure(self.filter_warn_threshold_ratio, self.filter_raise_threshold_ratio)
+        )
 
     def check_filter_ratio(self, total_seen: int, total_filtered: int) -> None:
         """Validate observed filter drop ratio against configured warn and raise thresholds.
@@ -106,23 +246,17 @@ class DatasetOptions:
         Args:
             total_seen (int): Total number of candidate records evaluated.
             total_filtered (int): Number of candidate records dropped by the filter.
-
-        Raises:
-            ValueError: If the filtered ratio reaches or exceeds ``filter_raise_threshold_ratio``.
         """
-        if total_seen <= 0:
-            return
-        ratio = total_filtered / total_seen
-        if self.filter_raise_threshold_ratio is not None and ratio >= self.filter_raise_threshold_ratio:
-            raise ValueError(
-                f"Filtered ratio {ratio:.2f} ({total_filtered}/{total_seen}) reached or exceeded "
-                f"filter_raise_threshold_ratio={self.filter_raise_threshold_ratio}"
+        warn_msg = raise_grain_boundary(
+            evaluate_filter_ratio_pure(
+                total_seen=total_seen,
+                total_filtered=total_filtered,
+                filter_warn_threshold_ratio=self.filter_warn_threshold_ratio,
+                filter_raise_threshold_ratio=self.filter_raise_threshold_ratio,
             )
-        if self.filter_warn_threshold_ratio is not None and ratio >= self.filter_warn_threshold_ratio:
-            _emit_warning(
-                f"Filtered ratio {ratio:.2f} ({total_filtered}/{total_seen}) reached or exceeded "
-                f"filter_warn_threshold_ratio={self.filter_warn_threshold_ratio}"
-            )
+        )
+        if warn_msg is not None:
+            _emit_warning(warn_msg)
 
 
 @dataclasses.dataclass
@@ -167,4 +301,8 @@ __all__ = [
     "LoadOptions",
     "MultiprocessingOptions",
     "ReadOptions",
+    "evaluate_filter_ratio_pure",
+    "validate_dataset_options_pure",
+    "validate_multiprocessing_options_pure",
+    "validate_read_options_pure",
 ]

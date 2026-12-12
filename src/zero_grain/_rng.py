@@ -1,17 +1,49 @@
-"""Deterministic random number generation and Simon cipher index shuffling utilities for zero-grain."""
+"""Deterministic random number generation, Simon Feistel cipher, and RNGDisciplineWitness for zero-grain."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import dataclasses
 import functools
 import math
 import random
+from collections.abc import Sequence
+
+import zero_jax
+from ml_switcheroo_compiler.contracts import RNGDisciplineWitness
+from ml_switcheroo_compiler.core.errors import (
+    CompilerDomainError,
+    InvariantViolationFault,
+)
+from ml_switcheroo_compiler.ops.random_stateless import stateless_fold_in
+from ml_switcheroo_ir import (
+    Eq,
+    Err,
+    NonNegativeInt,
+    Ok,
+    Result,
+    is_non_bool_int,
+)
+from zero_jax._types import ToListProtocol as ZeroJaxToListProtocol
+
+from zero_grain._errors import GrainDomainError, RefinedScalarFault
+from zero_grain._exceptions import raise_compiler_boundary, raise_grain_boundary
+from zero_grain._identifiers import (
+    FeistelRounds,
+    SeedU32,
+    as_non_negative_int,
+    parse_feistel_rounds,
+    parse_non_negative_field,
+)
 from zero_grain._types import (
     _ZERO_JAX_NUMPY_ADAPTER,
+    JAX_COMPILER_TENSOR_ISO,
     ArrayProtocol,
-    FlaxRngStream,
+    CompilerDevice,
+    CompilerDType,
+    CompilerTensor,
+    CompilerTensorConfig,
     FlaxRngs,
+    FlaxRngStream,
     JaxArray,
     JaxArrayLikeSpec,
     NestedNumericList,
@@ -21,7 +53,6 @@ from zero_grain._types import (
     array_to_list,
     get_numpy_module,
 )
-import zero_jax
 
 _MIN_BLOCK_SIZE = 16
 
@@ -30,16 +61,35 @@ def _as_jax_key(raw_key: JaxArrayLikeSpec) -> JaxArray:
     """Coerce a ``zero_jax.random`` key output into a ``JaxArray``.
 
     Args:
-        raw_key (JaxArrayLikeSpec): Output of ``PRNGKey`` or ``fold_in``.
+        raw_key (JaxArrayLikeSpec): Output of ``PRNGKey``.
 
     Returns:
         JaxArray: ``zero_jax.numpy.ndarray`` PRNG key.
     """
-    return raw_key if isinstance(raw_key, JaxArray) else _ZERO_JAX_NUMPY_ADAPTER.array([0, 0], dtype="uint32")
+    if isinstance(raw_key, CompilerTensor):
+        return JaxArray(raw_key)
+    if isinstance(raw_key, ZeroJaxToListProtocol):
+        raw_list = raw_key.tolist()
+        if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+            ints = [int(v) if isinstance(v, (int, float)) else 0 for v in raw_list]
+            return _ZERO_JAX_NUMPY_ADAPTER.array(ints, dtype="uint32")
+    return _ZERO_JAX_NUMPY_ADAPTER.array([0, 0], dtype="uint32")
+
+
+def _key_to_compiler_tensor(key: JaxArray) -> CompilerTensor:
+    """Project a ``JaxArray`` PRNG key into a ``CompilerTensor`` via ``JAX_COMPILER_TENSOR_ISO``.
+
+    Args:
+        key (JaxArray): Input 2-element ``uint32`` PRNG key.
+
+    Returns:
+        CompilerTensor: Backing compiler tensor.
+    """
+    return raise_compiler_boundary(JAX_COMPILER_TENSOR_ISO.to_target(key))
 
 
 def _split_jax_key(key: JaxArray, num: int = 2) -> list[JaxArray]:
-    """Split a ``JaxArray`` PRNG key into ``num`` subkeys using ``zero_jax.random.split``.
+    """Split a ``JaxArray`` PRNG key into ``num`` independent Philox subkeys.
 
     Args:
         key (JaxArray): Input 2-element ``uint32`` PRNG key.
@@ -48,8 +98,12 @@ def _split_jax_key(key: JaxArray, num: int = 2) -> list[JaxArray]:
     Returns:
         list[JaxArray]: List of ``num`` ``JaxArray`` subkeys.
     """
-    split_raw = zero_jax.random.split(key, num)
-    return [_as_jax_key(split_raw[i]) for i in range(num)] if isinstance(split_raw, JaxArray) else [key] * num
+    key_t = _key_to_compiler_tensor(key)
+    subkeys: list[JaxArray] = []
+    for idx in range(num):
+        folded = stateless_fold_in(key_t, idx + 1)
+        subkeys.append(JaxArray(folded) if isinstance(folded, CompilerTensor) else key)
+    return subkeys
 
 
 @functools.lru_cache(maxsize=256)
@@ -126,6 +180,62 @@ def _simon_encrypt(value: int, round_keys: Sequence[int], word_size: int) -> int
 
 
 @functools.lru_cache(maxsize=4096)
+def _simon_cycle_walk(index: int, max_index: int, seed_u32: int, rounds: int) -> int:
+    """Execute cycle-walking Simon Feistel encryption over validated bounds.
+
+    Args:
+        index (int): Non-negative index in ``[0, max_index]``.
+        max_index (int): Non-negative inclusive upper bound.
+        seed_u32 (int): Unsigned 32-bit integer seed.
+        rounds (int): Even Feistel round count in ``[4, 1024]``.
+
+    Returns:
+        int: Bijectively permuted index in ``[0, max_index]``.
+    """
+    if max_index == 0:
+        return 0
+    block_size = int(math.ceil(math.log2(max_index))) if max_index > 1 else 0
+    block_size = max(block_size + (block_size % 2), _MIN_BLOCK_SIZE)
+    word_size = block_size // 2
+    round_keys = _seed_seq_generate(seed_u32, rounds)
+    new_index = index
+    while True:
+        new_index = _simon_encrypt(new_index, round_keys, word_size)
+        if new_index <= max_index:
+            return new_index
+
+
+def index_shuffle_result(
+    index: NonNegativeInt,
+    max_index: NonNegativeInt,
+    seed: SeedU32,
+    rounds: FeistelRounds,
+) -> Result[GrainDomainError, NonNegativeInt]:
+    """Pure total Simon Feistel bijection over refined ``NewType`` parameters.
+
+    Args:
+        index (NonNegativeInt): Refined non-negative input index.
+        max_index (NonNegativeInt): Refined non-negative inclusive upper bound.
+        seed (SeedU32): Refined 32-bit unsigned seed.
+        rounds (FeistelRounds): Refined even Feistel round count in ``[4, 1024]``.
+
+    Returns:
+        Result[GrainDomainError, NonNegativeInt]: ``Ok(permuted_index)`` or ``Err(RefinedScalarFault)``.
+    """
+    idx_int = int(index)
+    max_int = int(max_index)
+    if idx_int > max_int:
+        return Err(
+            RefinedScalarFault(
+                field_name="index",
+                raw_value=idx_int,
+                reason=f"index must be in [0, {max_int}], got {idx_int}",
+            )
+        )
+    permuted = _simon_cycle_walk(idx_int, max_int, int(seed), int(rounds))
+    return Ok(as_non_negative_int(permuted))
+
+
 def index_shuffle(index: int, max_index: int, seed: int, rounds: int = 4) -> int:
     """Compute the shuffled position of ``index`` in ``[0, max_index]`` in $O(1)$ time.
 
@@ -134,30 +244,47 @@ def index_shuffle(index: int, max_index: int, seed: int, rounds: int = 4) -> int
     Args:
         index (int): Input index in ``[0, max_index]``.
         max_index (int): Maximum inclusive index.
-        seed (int): 32-bit unsigned integer seed.
+        seed (int): 32-bit integer seed.
         rounds (int): Even number of Feistel rounds in ``[4, 1024]``.
 
     Returns:
         int: Deterministically permuted index in ``[0, max_index]``.
-
-    Raises:
-        ValueError: If ``index < 0``, ``index > max_index``, or ``rounds`` is invalid.
     """
-    if rounds < 4 or rounds > 1024 or rounds % 2 != 0:
-        raise ValueError(f"rounds must be an even integer in [4, 1024], got {rounds}")
-    if index < 0 or index > max_index:
-        raise ValueError(f"index must be in [0, {max_index}], got {index}")
-    if max_index == 0:
-        return 0
-    block_size = int(math.ceil(math.log2(max_index))) if max_index > 1 else 0
-    block_size = max(block_size + (block_size % 2), _MIN_BLOCK_SIZE)
-    word_size = block_size // 2
-    round_keys = _seed_seq_generate(seed, rounds)
-    new_index = index
-    while True:
-        new_index = _simon_encrypt(new_index, round_keys, word_size)
-        if new_index <= max_index:
-            return new_index
+    parsed_rounds = raise_grain_boundary(parse_feistel_rounds(rounds))
+    if not is_non_bool_int(index) or not is_non_bool_int(max_index) or index < 0 or max_index < 0 or index > max_index:
+        return raise_grain_boundary(
+            Err(
+                RefinedScalarFault(
+                    field_name="index",
+                    raw_value=int(index),
+                    reason=f"index must be in [0, {max_index}], got {index}",
+                    is_type_error=not (is_non_bool_int(index) and is_non_bool_int(max_index)),
+                )
+            )
+        )
+    if not is_non_bool_int(seed):
+        return raise_grain_boundary(
+            Err(
+                RefinedScalarFault(
+                    field_name="seed",
+                    raw_value=str(seed),
+                    reason="seed must be an integer",
+                    is_type_error=True,
+                )
+            )
+        )
+    refined_idx = raise_grain_boundary(parse_non_negative_field("index", index))
+    refined_max = raise_grain_boundary(parse_non_negative_field("max_index", max_index))
+    refined_seed = SeedU32(as_non_negative_int(seed & 0xFFFFFFFF))
+    permuted = raise_grain_boundary(
+        index_shuffle_result(
+            index=refined_idx,
+            max_index=refined_max,
+            seed=refined_seed,
+            rounds=parsed_rounds,
+        )
+    )
+    return int(permuted)
 
 
 @dataclasses.dataclass
@@ -185,6 +312,24 @@ class DeterministicGenerator(RNGGeneratorProtocol):
         self._algorithm_name = algorithm_name
         self._rng = random.Random(seed)
         self._jax_key = jax_key
+
+    @property
+    def seed_value(self) -> int | None:
+        """Return the configured integer seed if explicitly set.
+
+        Returns:
+            int | None: Configured seed value or ``None``.
+        """
+        return self._seed
+
+    @property
+    def algorithm_name(self) -> str:
+        """Return the display name of the active bit generator.
+
+        Returns:
+            str: Bit-generator algorithm name.
+        """
+        return self._algorithm_name
 
     def random(self) -> float:
         """Return a random floating-point value in ``[0.0, 1.0)``.
@@ -269,6 +414,118 @@ class DeterministicGenerator(RNGGeneratorProtocol):
         return f"Generator({self._algorithm_name})"
 
 
+def _deterministic_generator_eq(lhs: DeterministicGenerator, rhs: DeterministicGenerator) -> bool:
+    """Compare two ``DeterministicGenerator`` instances by seed configuration.
+
+    Args:
+        lhs (DeterministicGenerator): First deterministic generator.
+        rhs (DeterministicGenerator): Second deterministic generator.
+
+    Returns:
+        bool: True when both generators share identical seed values.
+    """
+    return lhs.seed_value == rhs.seed_value
+
+
+def _split_deterministic_generator(
+    gen: DeterministicGenerator,
+    num: int,
+) -> Result[CompilerDomainError, tuple[DeterministicGenerator, ...]]:
+    """Deterministically split ``gen`` into ``num`` independent sub-generators.
+
+    Args:
+        gen (DeterministicGenerator): Parent deterministic generator.
+        num (int): Positive number of child generators to derive.
+
+    Returns:
+        Result[CompilerDomainError, tuple[DeterministicGenerator, ...]]:
+            ``Ok`` tuple of ``num`` child generators or ``Err(InvariantViolationFault)``.
+    """
+    if not is_non_bool_int(num) or num <= 0:
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_grain.rng_discipline",
+                invariant="positive_split_count",
+                context=f"Expected num >= 1, got {num!r}",
+            )
+        )
+    base = 0 if gen.seed_value is None else (gen.seed_value & 0xFFFFFFFF)
+    children = tuple(
+        DeterministicGenerator(
+            seed=((base * 1_000_003 + idx * 9_999_991 + 1) & 0xFFFFFFFF),
+            algorithm_name=gen.algorithm_name,
+        )
+        for idx in range(num)
+    )
+    return Ok(children)
+
+
+def _generator_to_canonical_seed(
+    gen: DeterministicGenerator,
+) -> Result[CompilerDomainError, CompilerTensor]:
+    """Encode ``gen`` into a canonical 2-element ``int64`` ``CompilerTensor`` ``[seed, has_seed]``.
+
+    Args:
+        gen (DeterministicGenerator): Source deterministic generator.
+
+    Returns:
+        Result[CompilerDomainError, CompilerTensor]: ``Ok(CompilerTensor)`` of shape ``(2,)``.
+    """
+    has_seed = 1 if gen.seed_value is not None else 0
+    seed_int = int(gen.seed_value) if gen.seed_value is not None else 0
+    return Ok(
+        CompilerTensor(
+            [seed_int, has_seed],
+            CompilerTensorConfig((2,), CompilerDType.int64, CompilerDevice("cpu")),
+        )
+    )
+
+
+def _generator_from_canonical_seed(
+    seed_tensor: CompilerTensor,
+) -> Result[CompilerDomainError, DeterministicGenerator]:
+    """Decode a canonical 2-element ``CompilerTensor`` back into a ``DeterministicGenerator``.
+
+    Args:
+        seed_tensor (CompilerTensor): Canonical seed tensor of shape ``(2,)``.
+
+    Returns:
+        Result[CompilerDomainError, DeterministicGenerator]:
+            ``Ok(DeterministicGenerator)`` or ``Err(InvariantViolationFault)``.
+    """
+    if seed_tensor.shape != (2,):
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_grain.rng_discipline",
+                invariant="canonical_seed_shape_2",
+                context=f"Expected canonical seed tensor shape (2,), got {seed_tensor.shape}",
+            )
+        )
+    raw_vals = array_to_list(JaxArray(seed_tensor))
+    if not isinstance(raw_vals, list) or len(raw_vals) != 2:
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_grain.rng_discipline",
+                invariant="canonical_seed_list_len_2",
+                context="Canonical seed tensor did not decode to a 2-element list",
+            )
+        )
+    v0 = raw_vals[0]
+    v1 = raw_vals[1]
+    seed_int = int(v0) if isinstance(v0, (int, float)) else 0
+    has_seed = int(v1) if isinstance(v1, (int, float)) else 0
+    return Ok(DeterministicGenerator(seed=seed_int if has_seed != 0 else None))
+
+
+DETERMINISTIC_GENERATOR_EQ: Eq[DeterministicGenerator] = Eq(eq=_deterministic_generator_eq)
+
+GRAIN_RNG_DISCIPLINE: RNGDisciplineWitness[DeterministicGenerator] = RNGDisciplineWitness(
+    split_key=_split_deterministic_generator,
+    to_canonical_seed=_generator_to_canonical_seed,
+    from_canonical_seed=_generator_from_canonical_seed,
+)
+
+
 def _extract_array_seed(key_arr: ArrayProtocol) -> int:
     """Extract a deterministic 32-bit integer seed from an ``ArrayProtocol`` PRNG key.
 
@@ -279,7 +536,7 @@ def _extract_array_seed(key_arr: ArrayProtocol) -> int:
         int: Extracted integer seed.
     """
     raw = array_to_list(key_arr)
-    raw_items: list[ScalarElement | NestedNumericList] = [item for item in raw] if isinstance(raw, list) else [raw]
+    raw_items: list[ScalarElement | NestedNumericList] = list(raw) if isinstance(raw, list) else [raw]
     if len(raw_items) == 2 and raw_items[0] == 0 and isinstance(raw_items[1], int):
         return int(raw_items[1])
     acc = 0
@@ -350,9 +607,11 @@ def derive_rng(
         base_key: JaxArray = base_seed
     else:
         base_key = _as_jax_key(zero_jax.random.PRNGKey(effective_base & 0xFFFFFFFF))
-    folded_key: JaxArray = _as_jax_key(zero_jax.random.fold_in(base_key, index))
+    folded_t = stateless_fold_in(_key_to_compiler_tensor(base_key), index)
+    folded_key: JaxArray = JaxArray(folded_t) if isinstance(folded_t, CompilerTensor) else base_key
     if op_seed != 0:
-        folded_key = _as_jax_key(zero_jax.random.fold_in(folded_key, op_seed))
+        folded_op_t = stateless_fold_in(_key_to_compiler_tensor(folded_key), op_seed)
+        folded_key = JaxArray(folded_op_t) if isinstance(folded_op_t, CompilerTensor) else folded_key
     split_keys = _split_jax_key(folded_key, 2)
     derived_key: JaxArray = split_keys[0]
     combined_seed = (effective_base * 1_000_003 + index * 9_999_991 + op_seed) & 0xFFFFFFFF
@@ -364,10 +623,13 @@ def derive_rng(
 
 
 __all__ = [
+    "DETERMINISTIC_GENERATOR_EQ",
     "DeterministicGenerator",
+    "GRAIN_RNG_DISCIPLINE",
     "_extract_array_seed",
     "_resolve_seed_int",
     "create_rng",
     "derive_rng",
     "index_shuffle",
+    "index_shuffle_result",
 ]

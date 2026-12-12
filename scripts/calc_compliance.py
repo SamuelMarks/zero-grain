@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""Script to calculate API and signature compliance against the Grain snapshot."""
+"""Calculate API and signature compliance against a validated v2.0.0 Grain snapshot."""
 
 from __future__ import annotations
 
 import ast
-from collections.abc import Sequence
 import json
-from pathlib import Path
 import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from ml_ecosystem_snapshots import (
+    SNAPSHOT_ENVELOPE_JSON_CODEC,
+    prove_envelope_valid,
+    upgrade_to_hydrated,
+)
+from ml_switcheroo_ir import Ok, Valid
+from ml_switcheroo_ir.typeclasses.codec import JsonValue
+
 import zero_grain
 import zero_grain.python
 
@@ -16,7 +25,7 @@ def _extract_module_exports(init_file: Path) -> set[str]:
     """Parse ``init_file`` via AST to extract all imported, assigned, and ``__all__`` symbol names.
 
     Args:
-        init_file (Path): Path to a Python ``__init__.py`` file.
+        init_file (Path): Path to a Python source or ``__init__.py`` file.
 
     Returns:
         set[str]: Exported symbol names defined in ``init_file``.
@@ -53,6 +62,40 @@ def _collect_exported_names() -> set[str]:
     return names
 
 
+def _extract_expected_names_from_json(raw_data: JsonValue) -> set[str]:
+    """Extract expected symbol names via ``ProvenSnapshot`` hydration or raw category fallback.
+
+    Args:
+        raw_data (JsonValue): Parsed JSON snapshot payload.
+
+    Returns:
+        set[str]: Expected API symbol names.
+    """
+    decoded = SNAPSHOT_ENVELOPE_JSON_CODEC.decode(raw_data)
+    if isinstance(decoded, Ok):
+        env_val = prove_envelope_valid(decoded.value)
+        if isinstance(env_val, Valid):
+            hyd_val = upgrade_to_hydrated(env_val.value)
+            if isinstance(hyd_val, Valid):
+                return {ref.name for ref in hyd_val.value.all_refs() if ref.name}
+
+    if not isinstance(raw_data, Mapping):
+        return set()
+    categories = raw_data.get("categories")
+    if not isinstance(categories, Mapping):
+        return set()
+
+    expected: set[str] = set()
+    for items in categories.values():
+        if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+            for item in items:
+                if isinstance(item, Mapping):
+                    name_val = item.get("name")
+                    if isinstance(name_val, str) and name_val:
+                        expected.add(name_val)
+    return expected
+
+
 def calculate_compliance(
     snapshot_path: Path = Path("snapshots/pygrain_v0.2.16.dev20260112.json"),
 ) -> tuple[int, int, list[str]]:
@@ -65,16 +108,8 @@ def calculate_compliance(
         tuple[int, int, list[str]]: ``(covered_count, total_count, missing_api_names)``.
     """
     raw_text = snapshot_path.read_text(encoding="utf-8")
-    data = json.loads(raw_text)
-    categories = data.get("categories", {})
-
-    expected: set[str] = {
-        str(item["name"])
-        for items in categories.values()
-        if isinstance(items, list)
-        for item in items
-        if isinstance(item, dict) and isinstance(item.get("name"), str) and item.get("name")
-    }
+    raw_data: JsonValue = json.loads(raw_text)
+    expected = _extract_expected_names_from_json(raw_data)
 
     exported = _collect_exported_names()
     covered = expected & exported
