@@ -1118,8 +1118,18 @@ def test_scripts_execution(tmp_path: Path) -> None:
     assert Path("src/zero_grain/py.typed").is_file()
     pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
     assert 'follow_imports = "silent"' in pyproject_text and "strict = true" in pyproject_text
+    assert "follow_untyped_imports = true" in pyproject_text
     ci_text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "--strict-v009" in ci_text and "check_function_coverage.py" in ci_text
+    assert "pip install -r requirements.txt" not in ci_text
+    assert "cdd-0.0.99rc46-py3-none-any.whl" in ci_text
+    assert "--verify-runtime-closure" in ci_text
+    dev_env_text = Path("setup_dev_env.sh").read_text(encoding="utf-8")
+    assert "--exec" in dev_env_text and "cdd-0.0.99rc46-py3-none-any.whl" in dev_env_text
+    pre_commit_text = Path(".pre-commit-config.yaml").read_text(encoding="utf-8")
+    assert "./setup_dev_env.sh --exec" in pre_commit_text
+    reqs_test_text = Path("requirements-test.txt").read_text(encoding="utf-8")
+    assert "zero-flax @" not in reqs_test_text and "cdd-0.0.99rc46-py3-none-any.whl" in reqs_test_text
 
 
 def test_lint_typing_entrypoint() -> None:
@@ -1198,6 +1208,40 @@ def test_upgraded_scripts_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     monkeypatch.chdir(bad_work_dir)
     assert check_deps.main(["src"]) == 1
     monkeypatch.undo()
+
+    import types
+
+    assert check_deps.verify_runtime_import_closure() == []
+    assert check_deps.main(["--verify-runtime-closure", "src"]) == 0
+
+    def _failing_importer(pkg_name: str) -> types.ModuleType:
+        """Raise ``ImportError`` for simulated missing dependency testing.
+
+        Args:
+            pkg_name (str): Candidate top-level module name.
+
+        Returns:
+            types.ModuleType: Never returns normally.
+        """
+        raise ImportError(f"missing {pkg_name}")
+
+    closure_errs = check_deps.verify_runtime_import_closure(
+        requirements_path=Path("requirements.txt"),
+        importer=_failing_importer,
+        loaded_modules={
+            "ml_switcheroo.core": types.ModuleType("ml_switcheroo.core"),
+            "unloaded_none": None,
+        },
+    )
+    assert any("Runtime import closure failure for 'zero_grain'" in err for err in closure_errs)
+    assert "Forbidden transitive runtime module loaded: 'ml_switcheroo'" in closure_errs
+    assert (
+        check_deps.main(
+            ["--verify-runtime-closure", "src"],
+            runtime_closure_checker=lambda: ["forced runtime closure error"],
+        )
+        == 1
+    )
 
     # 2. check_typing_discipline: new operator, cdd, pragma, dunder def, and direct dunder call bans
     extra_bad_typing = tmp_path / "extra_bad_typing.py"

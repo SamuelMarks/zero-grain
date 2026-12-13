@@ -508,10 +508,12 @@ def stage_needs_graph_evaluation(stage: DatasetStage) -> bool:
                     return True
                 seen_ops_or_batch = True
             case OpsStage(local_ops=local_ops):
-                if local_ops:
-                    seen_ops_or_batch = True
-                    if any(isinstance(op, MapWithIndexOperation) for op in local_ops) and (seen_shuffle or seen_repeat):
-                        return True
+                if not local_ops:
+                    continue
+                seen_ops_or_batch = True
+                if any(isinstance(op, MapWithIndexOperation) for op in local_ops) and (seen_shuffle or seen_repeat):
+                    return True
+                continue
             case ShuffleStage():
                 if seen_ops_or_batch or seen_shuffle or seen_repeat:
                     return True

@@ -176,6 +176,7 @@ module = [
     "zero_orbax.*",
 ]
 follow_imports = "silent"
+follow_untyped_imports = true
 disallow_any_explicit = false
 
 [[tool.mypy.overrides]]

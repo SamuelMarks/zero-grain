@@ -3,7 +3,7 @@ repos:
     hooks:
       - id: ruff-format
         name: Ruff Format
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec ruff format --check src scripts tests'
+        entry: ./setup_dev_env.sh --exec ruff format --check src scripts tests
         language: system
         types: [python]
         pass_filenames: false
@@ -11,7 +11,7 @@ repos:
 
       - id: ruff-check
         name: Ruff Check
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec ruff check src scripts tests'
+        entry: ./setup_dev_env.sh --exec ruff check src scripts tests
         language: system
         types: [python]
         pass_filenames: false
@@ -19,7 +19,7 @@ repos:
 
       - id: mypy
         name: Mypy Strict Type Check
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec mypy --strict src scripts tests'
+        entry: ./setup_dev_env.sh --exec mypy --strict src scripts tests
         language: system
         types: [python]
         pass_filenames: false
@@ -27,7 +27,7 @@ repos:
 
       - id: interrogate
         name: Interrogate Docstring Coverage (100%)
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec interrogate -c pyproject.toml -vv -f 100 src scripts tests'
+        entry: ./setup_dev_env.sh --exec interrogate -c pyproject.toml -vv -f 100 src scripts tests
         language: system
         types: [python]
         pass_filenames: false
@@ -35,7 +35,7 @@ repos:
 
       - id: check-docstrings
         name: AST Docstring Check (Module, Class, Function, Args, Returns, Raises)
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_docstrings.py src scripts tests'
+        entry: ./setup_dev_env.sh --exec python3 scripts/check_docstrings.py src scripts tests
         language: system
         types: [python]
         pass_filenames: false
@@ -43,7 +43,7 @@ repos:
 
       - id: check-typing-discipline
         name: AST Typing Discipline Check
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_typing_discipline.py src scripts tests'
+        entry: ./setup_dev_env.sh --exec python3 scripts/check_typing_discipline.py src scripts tests
         language: system
         types: [python]
         pass_filenames: false
@@ -51,7 +51,7 @@ repos:
 
       - id: check-test-completeness
         name: Check Exported API Test Completeness
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_test_completeness.py'
+        entry: ./setup_dev_env.sh --exec python3 scripts/check_test_completeness.py
         language: system
         types: [python]
         pass_filenames: false
@@ -59,7 +59,7 @@ repos:
 
       - id: check-deps
         name: Check Used Runtime Dependencies (src/)
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_deps.py src'
+        entry: ./setup_dev_env.sh --exec python3 scripts/check_deps.py --verify-runtime-closure src
         language: system
         types: [python]
         pass_filenames: false
@@ -67,7 +67,7 @@ repos:
 
       - id: check-compliance
         name: Check API Snapshot Compliance
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/calc_compliance.py'
+        entry: ./setup_dev_env.sh --exec python3 scripts/calc_compliance.py
         language: system
         types: [python]
         pass_filenames: false
@@ -75,7 +75,7 @@ repos:
 
       - id: check-v009-compliance
         name: Check ml-ecosystem-snapshots v0.0.9 API & ProvenSnapshot Compliance
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_compliance.py --strict-v009'
+        entry: ./setup_dev_env.sh --exec python3 scripts/check_compliance.py --strict-v009
         language: system
         types: [python]
         pass_filenames: false
@@ -83,7 +83,7 @@ repos:
 
       - id: pytest-cov
         name: Pytest (100% Function, Line & Branch Coverage)
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec pytest --cov=src --cov=scripts --cov-branch --cov-report=term-missing --cov-report=json --cov-fail-under=100'
+        entry: ./setup_dev_env.sh --exec pytest --cov=src --cov=scripts --cov-branch --cov-report=term-missing --cov-report=json --cov-fail-under=100
         language: system
         types: [python]
         pass_filenames: false
@@ -91,7 +91,7 @@ repos:
 
       - id: check-function-coverage
         name: Check 100% Per-Function & Per-Branch Coverage
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_function_coverage.py'
+        entry: ./setup_dev_env.sh --exec python3 scripts/check_function_coverage.py
         language: system
         types: [python]
         pass_filenames: false
@@ -99,7 +99,7 @@ repos:
 
       - id: update-badges
         name: Update README Badges
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 -m scripts.update_badges'
+        entry: ./setup_dev_env.sh --exec python3 -m scripts.update_badges
         language: system
         types: [python]
         pass_filenames: false

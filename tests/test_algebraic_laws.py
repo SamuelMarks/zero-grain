@@ -930,6 +930,7 @@ def test_remaining_pure_and_boundary_branches(tmp_path: Path) -> None:
         dataset_options=ds_opts,
     )
     assert extract_stage_filter_options(ops_with_opts) is ds_opts
+    assert stage_needs_graph_evaluation(ops_with_opts) is False
     orphan_b = BatchStage(
         parent=None,
         fallback_base_len=as_non_negative_int(0),

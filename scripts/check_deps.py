@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import re
 import sys
 import sysconfig
-from collections.abc import Sequence
+import types
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 _STDLIB_DIR = Path(sysconfig.get_paths()["stdlib"])
@@ -218,16 +220,64 @@ def check_manifest_used_deps(
     return violations
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def verify_runtime_import_closure(
+    requirements_path: Path = Path("requirements.txt"),
+    forbidden_packages: frozenset[str] = FORBIDDEN_PACKAGES,
+    *,
+    importer: Callable[[str], types.ModuleType] = importlib.import_module,
+    loaded_modules: Mapping[str, types.ModuleType | None] | None = None,
+) -> list[str]:
+    """Verify every declared runtime dependency and ``zero_grain`` imports without forbidden module leaks.
+
+    Args:
+        requirements_path (Path): Runtime dependency manifest file to audit.
+        forbidden_packages (frozenset[str]): Top-level package names prohibited from entering ``sys.modules``.
+        importer (Callable[[str], types.ModuleType]): Pure module loader callback.
+        loaded_modules (Mapping[str, types.ModuleType | None] | None): Optional explicit ``sys.modules`` snapshot.
+
+    Returns:
+        list[str]: Human-readable violation messages (empty when the runtime import closure is clean).
+    """
+    declared_pkgs = sorted(set(parse_requirements_modules(requirements_path).keys()) | {"zero_grain"})
+    violations: list[str] = []
+    for pkg in declared_pkgs:
+        try:
+            importer(pkg)
+        except ImportError as exc:
+            violations.append(f"Runtime import closure failure for '{pkg}': {exc}")
+
+    active_modules: Mapping[str, types.ModuleType | None] = (
+        loaded_modules if loaded_modules is not None else sys.modules
+    )
+    forbidden_loaded = sorted(
+        {
+            mod_name.split(".")[0]
+            for mod_name, mod_obj in active_modules.items()
+            if mod_obj is not None and mod_name.split(".")[0] in forbidden_packages
+        }
+    )
+    for root_pkg in forbidden_loaded:
+        violations.append(f"Forbidden transitive runtime module loaded: '{root_pkg}'")
+    return violations
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runtime_closure_checker: Callable[[], list[str]] = verify_runtime_import_closure,
+) -> int:
     """Verify that all Python files in target directories only import approved modules and match ``requirements.txt``.
 
     Args:
-        argv (Sequence[str] | None): Optional CLI arguments specifying target paths.
+        argv (Sequence[str] | None): Optional CLI arguments specifying target paths and ``--verify-runtime-closure``.
+        runtime_closure_checker (Callable[[], list[str]]): Callback returning runtime import closure violations.
 
     Returns:
         int: Zero if compliant, or 1 if any disallowed or mismatched dependencies are found.
     """
-    args = list(argv) if argv is not None else sys.argv[1:]
+    raw_args = list(argv) if argv is not None else sys.argv[1:]
+    verify_closure = "--verify-runtime-closure" in raw_args
+    args = [a for a in raw_args if a != "--verify-runtime-closure"]
     targets = [Path(a) for a in args] if args else [Path("src")]
     exit_code = 0
 
@@ -245,6 +295,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if targets == [Path("src")] and Path("requirements.txt").is_file():
         for manifest_err in check_manifest_used_deps(Path("requirements.txt"), Path("src")):
             print(manifest_err, file=sys.stderr)
+            exit_code = 1
+
+    if verify_closure:
+        for closure_err in runtime_closure_checker():
+            print(closure_err, file=sys.stderr)
             exit_code = 1
 
     return exit_code

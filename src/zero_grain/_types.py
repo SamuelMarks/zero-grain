@@ -749,15 +749,15 @@ def is_dataclass_instance(value: ElementTree) -> TypeGuard[DataclassProtocol]:
 
 
 def is_mappable_dataclass_instance(value: ElementTree) -> TypeGuard[MappableDataclassProtocol]:
-    """Check whether ``value`` is a ``zero_chex`` ``MappableDataclassProtocol`` instance.
+    """Check whether ``value`` is a ``zero_chex`` ``MappableDataclassProtocol`` dataclass instance.
 
     Args:
         value (ElementTree): Candidate value to inspect.
 
     Returns:
-        TypeGuard[MappableDataclassProtocol]: True if ``value`` implements ``MappableDataclassProtocol``.
+        TypeGuard[MappableDataclassProtocol]: True if ``value`` is a dataclass implementing ``MappableDataclassProtocol``.
     """
-    return isinstance(value, MappableDataclassProtocol) and not isinstance(value, type)
+    return is_dataclass_instance(value) and isinstance(value, MappableDataclassProtocol)
 
 
 def is_namedtuple_instance(value: ElementTree) -> TypeGuard[NamedTupleProtocol]:
