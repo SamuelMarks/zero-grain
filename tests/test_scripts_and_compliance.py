@@ -1115,21 +1115,35 @@ def test_scripts_execution(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0
 
+    import zero_grain
+
+    assert zero_grain.__version__ == "0.2.16.dev20260112"
+    assert "__version__" in zero_grain.__all__
     assert Path("src/zero_grain/py.typed").is_file()
     pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
     assert 'follow_imports = "silent"' in pyproject_text and "strict = true" in pyproject_text
     assert "follow_untyped_imports = true" in pyproject_text
+    assert 'dynamic = ["version", "dependencies", "optional-dependencies"]' in pyproject_text
+    assert 'path = "src/zero_grain/__init__.py"' in pyproject_text
+    assert 'version = "0.2.16.dev20260112"' not in pyproject_text
+    assert 'dev = ["requirements-test.txt", "requirements-dev.txt"]' in pyproject_text
+    workflow_files = sorted(p.name for p in Path(".github/workflows").glob("*.y*ml"))
+    assert workflow_files == ["ci.yml"]
     ci_text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "--strict-v009" in ci_text and "check_function_coverage.py" in ci_text
     assert "pip install -r requirements.txt" not in ci_text
-    assert "cdd-0.0.99rc46-py3-none-any.whl" in ci_text
+    assert "requirements-test.txt requirements-dev.txt" in ci_text
     assert "--verify-runtime-closure" in ci_text
+    assert "refs/tags/v" in ci_text and "softprops/action-gh-release@v3" in ci_text
+    assert "dist/*-py3-none-any.whl" in ci_text
     dev_env_text = Path("setup_dev_env.sh").read_text(encoding="utf-8")
-    assert "--exec" in dev_env_text and "cdd-0.0.99rc46-py3-none-any.whl" in dev_env_text
+    assert "--exec" in dev_env_text and "requirements-dev.txt" in dev_env_text
     pre_commit_text = Path(".pre-commit-config.yaml").read_text(encoding="utf-8")
     assert "./setup_dev_env.sh --exec" in pre_commit_text
     reqs_test_text = Path("requirements-test.txt").read_text(encoding="utf-8")
     assert "zero-flax @" not in reqs_test_text and "cdd-0.0.99rc46-py3-none-any.whl" in reqs_test_text
+    reqs_dev_text = Path("requirements-dev.txt").read_text(encoding="utf-8")
+    assert "-r requirements-test.txt" in reqs_dev_text and "hatch-requirements-txt" in reqs_dev_text
 
 
 def test_lint_typing_entrypoint() -> None:

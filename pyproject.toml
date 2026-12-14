@@ -4,7 +4,6 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero_grain"
-version = "0.2.16.dev20260112"
 description = "Zero-dependency implementation of Google Grain API"
 authors = [
     { name = "Samuel Marks <807580+SamuelMarks@users.noreply.github.com>" }
@@ -21,10 +20,14 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
-dynamic = ["dependencies", "optional-dependencies"]
+dynamic = ["version", "dependencies", "optional-dependencies"]
 
 [project.urls]
 Homepage = "https://github.com/SamuelMarks/zero-grain"
+
+[tool.hatch.version]
+path = "src/zero_grain/__init__.py"
+pattern = '''^__version__(?:\s*:\s*str)?\s*=\s*["'](?P<version>[^"']+)["']'''
 
 [tool.hatch.metadata]
 allow-direct-references = true
@@ -33,6 +36,7 @@ allow-direct-references = true
 files = ["requirements.txt"]
 
 [tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]
+dev = ["requirements-test.txt", "requirements-dev.txt"]
 test = ["requirements-test.txt"]
 
 [tool.hatch.build.targets.wheel]

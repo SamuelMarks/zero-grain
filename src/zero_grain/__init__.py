@@ -92,6 +92,8 @@ from zero_grain.transforms import (
     Transformation,
 )
 
+__version__: str = "0.2.16.dev20260112"
+
 __all__ = [
     "ArrayRecordDataSource",
     "Batch",
@@ -156,6 +158,7 @@ __all__ = [
     "TfRandomMap",
     "TfRandomMapTransform",
     "Transformation",
+    "__version__",
     "_EagerDataLoaderIterator",
     "_batch_elements",
     "apply_transformations",
