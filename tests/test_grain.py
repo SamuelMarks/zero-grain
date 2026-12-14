@@ -1017,7 +1017,7 @@ def test_ecosystem_orbax_checkpointing(tmp_path: Path) -> None:
 
 
 def test_ecosystem_chex_jax_flax_optax_integration() -> None:
-    """Verify ``zero_chex``, ``zero_jax``, ``zero_flax``, and ``CompilerTensor`` integration."""
+    """Verify ``zero_chex``, ``zero_jax``, structural Flax protocols, and ``CompilerTensor`` integration."""
     import zero_chex as chex
     import zero_jax
     import zero_optax as _zero_optax
@@ -1025,8 +1025,10 @@ def test_ecosystem_chex_jax_flax_optax_integration() -> None:
     from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
     from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
     from zero_chex.types import ZeroArray
-    from zero_flax import nnx
     from zero_jax.numpy import ndarray as JaxArray
+
+    from tests.conftest import Param, Rngs, State
+    from zero_grain._types import FlaxState
 
     assert callable(_zero_optax.sgd)
 
@@ -1131,35 +1133,42 @@ def test_ecosystem_chex_jax_flax_optax_integration() -> None:
     rng_from_int = create_rng(42)
     assert rng_from_key.integers(0, 1000) == rng_from_int.integers(0, 1000)
 
-    flax_rngs = nnx.Rngs(77)
+    flax_rngs = Rngs(77)
     rng_from_flax = create_rng(flax_rngs)
     assert 0 <= rng_from_flax.integers(0, 100) < 100
     derived_from_key = derive_rng(prng_key, index=0, op_seed=1)
     derived_from_int = derive_rng(42, index=0, op_seed=1)
     assert derived_from_key.integers(0, 1000) == derived_from_int.integers(0, 1000)
 
-    # Feed zero_grain.DataLoader batches directly into zero_flax.nnx.Linear parameter update step
+    # Feed zero_grain.DataLoader batches directly into pure zero_jax linear parameter update step
     dl_train: DataLoader[TrainingSample] = DataLoader(
         data_source=InMemoryDataSource(records),
         sampler=SequentialSampler(len(records)),
         operations=[BatchOperation(batch_size=2)],
     )
-    model = nnx.Linear(2, 1, rngs=nnx.Rngs(0))
-    assert model.bias is not None
-    initial_bias_list = model.bias.value.tolist()
+    kernel_param = Param(_make_jax_arr([[0.5], [-0.25]]))
+    bias_param = Param(_make_jax_arr([0.1]))
+    linear_state = State({"kernel": kernel_param, "bias": bias_param})
+    assert isinstance(linear_state, FlaxState)
+    assert isinstance(bias_param.value, JaxArray)
+    initial_bias_list = bias_param.value.tolist()
 
     for batch in dl_train:
         assert isinstance(batch, TrainingSample)
-        preds = model(batch.x)
+        k_val = kernel_param.value
+        b_val = bias_param.value
+        assert isinstance(k_val, JaxArray) and isinstance(b_val, JaxArray)
+        preds = (batch.x @ k_val._tensor) + b_val._tensor
         assert isinstance(preds, JaxArray)
         chex.assert_shape(preds, (2, 1))
-        new_k = model.kernel.value - 0.05
-        new_b = model.bias.value - 0.05
-        assert new_k.shape == model.kernel.value.shape and new_b.shape == model.bias.value.shape
-        model.kernel.value = new_k
-        model.bias.value = new_b
+        new_k = k_val - 0.05
+        new_b = b_val - 0.05
+        assert new_k.shape == k_val.shape and new_b.shape == b_val.shape
+        kernel_param.value = new_k
+        bias_param.value = new_b
 
-    assert model.bias.value.tolist() != initial_bias_list
+    assert isinstance(bias_param.value, JaxArray)
+    assert bias_param.value.tolist() != initial_bias_list
 
 
 def test_v005_methods_and_experimental_datasets(tmp_path: Path) -> None:
@@ -1756,12 +1765,12 @@ def test_multistage_graph_evaluation_and_sequential_slice_and_shm(
 
 
 def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path) -> None:
-    """Verify end-to-end pipeline across ``zero_jax``, ``zero_chex``, ``zero_flax``, ``zero_optax``, and ``zero_orbax``.
+    """Verify end-to-end pipeline across ``zero_jax``, ``zero_chex``, structural Flax protocols, ``zero_optax``, and ``zero_orbax``.
 
-    Tests ``MapDataset.source(...)`` -> ``.seed(zero_flax.nnx.Rngs(42))`` -> ``.random_map(...)``
-    using ``zero_jax.random`` and ``zero_flax.nnx.Dropout`` -> ``MixedMapDataset`` with
+    Tests ``MapDataset.source(...)`` -> ``.seed(Rngs(42))`` -> ``.random_map(...)``
+    using ``zero_jax.random`` -> ``MixedMapDataset`` with
     ``zero_optax.linear_schedule`` mixing weights -> ``.batch(batch_size=4, as_jax_array=True)``
-    emitting ``zero_jax.numpy.ndarray`` -> ``zero_flax.nnx.Linear`` forward pass ->
+    emitting ``zero_jax.numpy.ndarray`` -> pure ``zero_jax`` linear forward pass ->
     ``zero_optax.adam`` update -> ``zero_orbax.CheckpointManager`` save/restore of
     iterator + model + optimizer -> ``zero_chex.assert_trees_all_close``.
 
@@ -1771,15 +1780,14 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
     from collections.abc import Iterator, Mapping
 
     import zero_chex as chex
-    import zero_flax
     import zero_jax
     import zero_optax
     import zero_orbax
-    from zero_flax import nnx
-    from zero_flax.core import FrozenDict
     from zero_jax.numpy import ndarray as JaxArray
 
+    from tests.conftest import BatchStat, FrozenDict, Param, Rngs, State
     from zero_grain import (
+        CheckpointHandler,
         MixedIterDataset,
         MixedMapDataset,
         PyGrainCheckpointHandler,
@@ -1789,7 +1797,7 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
         register_with_orbax,
         validate_restored_state,
     )
-    from zero_grain._rng import DeterministicGenerator, derive_rng
+    from zero_grain._rng import DeterministicGenerator, _GrainRngs, derive_rng
     from zero_grain._tree import (
         _assert_same_structure,
         _batch_elements,
@@ -1799,7 +1807,19 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
         _pad_jax_leaf,
         _zero_like_element,
     )
-    from zero_grain._types import _ZERO_JAX_NUMPY_ADAPTER, CompilerTensor, array_to_list
+    from zero_grain._types import (
+        _ZERO_JAX_NUMPY_ADAPTER,
+        CompilerTensor,
+        FlaxRngs,
+        FlaxRngStream,
+        FlaxState,
+        FlaxVariable,
+        FlaxVariableBase,
+        array_to_list,
+    )
+    from zero_grain._types import (
+        FrozenDict as FrozenDictProto,
+    )
     from zero_grain.checkpoint import _coerce_state_dict
     from zero_grain.dataset import _evaluate_weights_at_step, _extract_weight_float
     from zero_grain.record import (
@@ -1855,9 +1875,24 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
     assert isinstance(chex.trees.tree_map(_scale_leaf, meta_node), RecordMetadata)
     chex.assert_trees_all_close(jit_mapped, Record(metadata=meta_node, data=_f32([2.0, 4.0])))
 
-    jit_mod = nnx.Jit(nnx.Linear(2, 2, rngs=nnx.Rngs(0)))
-    jit_arr_out = jit_mod(rec_node.data)
-    assert isinstance(jit_arr_out, JaxArray) and jit_arr_out.shape == (2,)
+    from zero_jax._types import PyTree as JaxPyTree
+
+    def _identity_pytree(*args: JaxPyTree, **kwargs: JaxPyTree) -> JaxPyTree:
+        """Forward a PyTree mapping argument through ``zero_jax.jit``.
+
+        Args:
+            *args (JaxPyTree): Positional PyTree arguments.
+            **kwargs (JaxPyTree): Keyword PyTree arguments.
+
+        Returns:
+            JaxPyTree: Traced PyTree output.
+        """
+        del kwargs
+        return args[0]
+
+    jit_fn = zero_jax.jit(_identity_pytree)
+    jit_tree_out = jit_fn({"data": rec_node.data._tensor})
+    assert isinstance(jit_tree_out, Mapping) and "data" in jit_tree_out
 
     # 2. Verify DeterministicGenerator .jax_key(), .flax_rngs(), and derive_rng with PRNGKey & RngStream
     raw_gen = DeterministicGenerator(seed=123)
@@ -1866,10 +1901,13 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
     assert k1.shape == (2,)
     assert array_to_list(k1) != array_to_list(k2)
     flax_rngs_inst = raw_gen.flax_rngs()
-    assert isinstance(flax_rngs_inst, nnx.Rngs)
-    dropout_mod = nnx.Dropout(rate=0.25, rngs=flax_rngs_inst)
-    dropped_arr = dropout_mod(_f32([1.0, 1.0, 1.0, 1.0]))
-    assert dropped_arr.shape == (4,)
+    assert isinstance(flax_rngs_inst, FlaxRngs)
+    assert isinstance(flax_rngs_inst, _GrainRngs)
+    assert isinstance(flax_rngs_inst.default, FlaxRngStream)
+    assert flax_rngs_inst.default.key.shape == (2,)
+    assert flax_rngs_inst.params().shape == (2,)
+    assert flax_rngs_inst.dropout().shape == (2,)
+    assert flax_rngs_inst().shape == (2,)
 
     from zero_grain._rng import _as_jax_key as _coerce_key
 
@@ -1888,35 +1926,44 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
     with pytest.raises(ValueError, match="inhomogeneous leaf shapes"):
         _convert_leaf_batch([_f32([1.0, 1.0]), _f32([1.0, 1.0, 1.0])], as_jax_array=True)
 
-    v1: nnx.Param[JaxArray] = nnx.Param(_f32([1.0, 2.0]))
-    v2: nnx.Param[JaxArray] = nnx.Param(_f32([3.0, 4.0]))
+    v1 = Param(_f32([1.0, 2.0]))
+    v2 = Param(_f32([3.0, 4.0]))
+    assert isinstance(v1, FlaxVariable)
+    assert isinstance(v1, FlaxVariableBase)
+    assert isinstance(v1.copy(), Param)
     batched_var = _batch_elements([v1, v2], as_jax_array=True)
-    assert isinstance(batched_var, nnx.Param) and batched_var.value.shape == (2, 2)
-    v_scalar: nnx.Param[int] = nnx.Param(1)
-    batched_scalar_var = _batch_elements([v_scalar, nnx.Param(2)], as_jax_array=False)
-    assert isinstance(batched_scalar_var, nnx.Param)
+    assert (
+        isinstance(batched_var, Param) and isinstance(batched_var.value, JaxArray) and batched_var.value.shape == (2, 2)
+    )
+    v_scalar = Param(1)
+    batched_scalar_var = _batch_elements([v_scalar, Param(2)], as_jax_array=False)
+    assert isinstance(batched_scalar_var, Param)
     with pytest.raises(TypeError, match="Record structures do not match"):
-        _batch_elements([v1, nnx.BatchStat(_f32([1.0, 2.0]))])
+        _batch_elements([v1, BatchStat(_f32([1.0, 2.0]))])
 
     zero_var = _zero_like_element(v1)
-    assert isinstance(zero_var, nnx.Param)
+    assert isinstance(zero_var, Param)
     zero_var_scalar = _zero_like_element(v_scalar)
-    assert isinstance(zero_var_scalar, nnx.Param)
+    assert isinstance(zero_var_scalar, Param)
 
-    st1 = nnx.State({"w": v1})
-    st2 = nnx.State({"w": v2})
+    st1 = State({"w": v1})
+    st2 = State({"w": v2})
+    assert isinstance(st1, FlaxState)
+    assert "w" in st1.flat_state()
     batched_st = _batch_elements([st1, st2], as_jax_array=True)
-    assert isinstance(batched_st, nnx.State)
-    assert isinstance(_zero_like_element(st1), nnx.State)
+    assert isinstance(batched_st, State)
+    assert isinstance(_zero_like_element(st1), State)
 
     fd1 = FrozenDict({"k": _f32([1.0, 2.0])})
     fd2 = FrozenDict({"k": _f32([3.0, 4.0])})
+    assert isinstance(fd1, FrozenDictProto)
+    assert "k" in fd1.unfreeze()
     batched_fd = _batch_elements([fd1, fd2], as_jax_array=True)
     assert isinstance(batched_fd, FrozenDict)
     assert isinstance(_zero_like_element(fd1), FrozenDict)
-    assert isinstance(_map_tree(lambda x: x, v1), nnx.Param)
-    assert isinstance(_map_tree(lambda x: x, v_scalar), nnx.Param)
-    assert isinstance(_map_tree(lambda x: x, st1), nnx.State)
+    assert isinstance(_map_tree(lambda x: x, v1), Param)
+    assert isinstance(_map_tree(lambda x: x, v_scalar), Param)
+    assert isinstance(_map_tree(lambda x: x, st1), State)
     assert isinstance(_map_tree(lambda x: x, fd1), FrozenDict)
 
     batched_list_jax = _batch_elements([[1.0, 2.0], [3.0, 4.0]], as_jax_array=True)
@@ -2018,14 +2065,9 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
         return sample
 
     ds_a: MapDataset[ElementTree] = (
-        MapDataset.source(raw_samples_a)
-        .seed(zero_flax.nnx.Rngs(42))
-        .shuffle(zero_flax.nnx.Rngs(42))
-        .random_map(_augment_sample, seed=zero_flax.nnx.Rngs(42))
+        MapDataset.source(raw_samples_a).seed(Rngs(42)).shuffle(Rngs(42)).random_map(_augment_sample, seed=Rngs(42))
     )
-    ds_b: MapDataset[ElementTree] = (
-        MapDataset.source(raw_samples_b).seed(zero_flax.nnx.Rngs(99)).random_map(_augment_sample)
-    )
+    ds_b: MapDataset[ElementTree] = MapDataset.source(raw_samples_b).seed(Rngs(99)).random_map(_augment_sample)
 
     sched_a = zero_optax.linear_schedule(init_value=0.8, end_value=0.2, transition_steps=16)
     sched_b = zero_optax.cosine_decay_schedule(init_value=0.2, decay_steps=16, alpha=0.5)
@@ -2071,7 +2113,7 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
     )
     iter_batched: IterDataset[ElementTree] = iter_mixed.random_map(
         _augment_sample,
-        seed=zero_flax.nnx.Rngs(7),
+        seed=Rngs(7),
     ).batch(
         batch_size=4,
         as_jax_array=True,
@@ -2080,11 +2122,43 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
     assert isinstance(first_iter_batch, dict) and isinstance(first_iter_batch["x"], JaxArray)
     assert isinstance(IterDataset.mix([ds_a, ds_b], weights=[0.5, 0.5]), MixedIterDataset)
 
-    # Train 1 step with zero_flax.nnx.Linear and zero_optax.adam, then checkpoint with zero_orbax
-    model = zero_flax.nnx.Linear(in_features=2, out_features=1, rngs=zero_flax.nnx.Rngs(0))
+    from zero_optax._types import PyTree as OptaxPyTree
+
+    # Train 1 step with pure zero_jax linear state and zero_optax.adam, then checkpoint with zero_orbax
+    def _linear_forward(x_in: JaxArray, st: State) -> JaxArray:
+        """Compute a pure ``zero_jax`` linear forward pass ``x_in @ kernel + bias``.
+
+        Args:
+            x_in (JaxArray): Input batch array of shape ``(batch, 2)``.
+            st (State): Parameter state mapping holding ``kernel`` and ``bias`` ``Param`` entries.
+
+        Returns:
+            JaxArray: Linear projection output of shape ``(batch, 1)``.
+        """
+        k_entry = st["kernel"]
+        b_entry = st["bias"]
+        assert isinstance(k_entry, Param) and isinstance(k_entry.value, JaxArray)
+        assert isinstance(b_entry, Param) and isinstance(b_entry.value, JaxArray)
+        return (x_in @ k_entry.value._tensor) + b_entry.value._tensor
+
+    init_rngs = Rngs(0)
+    assert init_rngs.params().shape == (2,) and init_rngs.dropout().shape == (2,)
+    model_state = State(
+        {
+            "kernel": Param(_f32([[0.5], [-0.25]])),
+            "bias": Param(_f32([0.1])),
+        }
+    )
     tx = zero_optax.adam(learning_rate=0.05)
-    graphdef, model_state = zero_flax.nnx.split(model)
-    opt_state = tx.init(model_state.to_optax_tree())
+    k_init = model_state["kernel"]
+    b_init = model_state["bias"]
+    assert isinstance(k_init, Param) and isinstance(k_init.value, JaxArray)
+    assert isinstance(b_init, Param) and isinstance(b_init.value, JaxArray)
+    current_params_tree: dict[str, OptaxPyTree] = {
+        "kernel": k_init.value._tensor,
+        "bias": b_init.value._tensor,
+    }
+    opt_state = tx.init(current_params_tree)
 
     train_iter = iter(batched_pipeline)
     batch_step0 = next(train_iter)
@@ -2094,30 +2168,40 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
     assert isinstance(bx0, JaxArray) and isinstance(by0, JaxArray)
     chex.assert_axis_dimension(bx0, 0, 4)
 
-    preds0 = model(bx0)
+    preds0 = _linear_forward(bx0, model_state)
     assert isinstance(preds0, JaxArray)
-    assert model.bias is not None
-    grad_kernel = _ZERO_JAX_NUMPY_ADAPTER.zeros_like(model.kernel.value) + 0.1
-    grad_bias = _ZERO_JAX_NUMPY_ADAPTER.zeros_like(model.bias.value) + 0.1
-    _, current_state = zero_flax.nnx.split(model)
-    grads_tree = current_state.to_optax_tree()
-    grads_tree["kernel"] = grad_kernel._tensor
-    grads_tree["bias"] = grad_bias._tensor
-    updates, opt_state = tx.update(grads_tree, opt_state, current_state.to_optax_tree())
-    new_params = zero_optax.apply_updates(current_state.to_optax_tree(), updates)
+    grad_kernel = _ZERO_JAX_NUMPY_ADAPTER.zeros_like(k_init.value) + 0.1
+    grad_bias = _ZERO_JAX_NUMPY_ADAPTER.zeros_like(b_init.value) + 0.1
+    grads_tree: dict[str, OptaxPyTree] = {
+        "kernel": grad_kernel._tensor,
+        "bias": grad_bias._tensor,
+    }
+    updates, opt_state = tx.update(grads_tree, opt_state, current_params_tree)
+    new_params = zero_optax.apply_updates(current_params_tree, updates)
     assert isinstance(new_params, dict)
-    updated_state = zero_flax.nnx.State.from_optax_tree(new_params, current_state)
-    zero_flax.nnx.update(model, updated_state)
+    new_k_tensor = new_params["kernel"]
+    new_b_tensor = new_params["bias"]
+    assert isinstance(new_k_tensor, CompilerTensor) and isinstance(new_b_tensor, CompilerTensor)
+    model_state.update(
+        {
+            "kernel": k_init.replace(value=JaxArray(new_k_tensor)),
+            "bias": b_init.replace(value=JaxArray(new_b_tensor)),
+        }
+    )
 
     # Save iterator + model + optimizer atomically via zero_orbax.CheckpointManager
-    assert model.bias is not None
+    k_upd = model_state["kernel"]
+    b_upd = model_state["bias"]
+    assert isinstance(k_upd, Param) and isinstance(k_upd.value, JaxArray)
+    assert isinstance(b_upd, Param) and isinstance(b_upd.value, JaxArray)
     model_orbax_tree: dict[str, OrbaxPyTree] = {
-        "kernel": model.kernel.value._tensor,
-        "bias": model.bias.value._tensor,
+        "kernel": k_upd.value._tensor,
+        "bias": b_upd.value._tensor,
     }
     ckpt_dir = tmp_path / "orbax_grain_ckpt"
     custom_reg = register_with_orbax(item_name="iterator")
     assert custom_reg.has("iterator", PyGrainCheckpointSave)
+    assert issubclass(PyGrainCheckpointHandler, CheckpointHandler)
     mgr = zero_orbax.checkpoint.CheckpointManager(ckpt_dir)
     mgr.save(
         step=1,
@@ -2148,17 +2232,31 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
 
     assert isinstance(restored_bundle, dict)
     restored_model_raw = restored_bundle["model"]
-    restored_model_state = (
-        zero_flax.nnx.State.from_optax_tree(
-            {str(k): v for k, v in restored_model_raw.items() if isinstance(v, (int, float, JaxArray, CompilerTensor))},
-            updated_state,
+    assert isinstance(restored_model_raw, Mapping)
+    restored_k_val = restored_model_raw["kernel"]
+    restored_b_val = restored_model_raw["bias"]
+    restored_k_arr = (
+        JaxArray(restored_k_val)
+        if isinstance(restored_k_val, CompilerTensor)
+        else (
+            restored_k_val if isinstance(restored_k_val, JaxArray) else _ZERO_JAX_NUMPY_ADAPTER.asarray(restored_k_val)
         )
-        if isinstance(restored_model_raw, Mapping)
-        else updated_state
     )
-    restored_model = zero_flax.nnx.merge(graphdef, restored_model_state)
-    pred_orig = model(expected_next_batch["x"])
-    pred_restored = restored_model(expected_next_batch["x"])
+    restored_b_arr = (
+        JaxArray(restored_b_val)
+        if isinstance(restored_b_val, CompilerTensor)
+        else (
+            restored_b_val if isinstance(restored_b_val, JaxArray) else _ZERO_JAX_NUMPY_ADAPTER.asarray(restored_b_val)
+        )
+    )
+    restored_model_state = State(
+        {
+            "kernel": Param(restored_k_arr),
+            "bias": Param(restored_b_arr),
+        }
+    )
+    pred_orig = _linear_forward(expected_next_batch["x"], model_state)
+    pred_restored = _linear_forward(expected_next_batch["x"], restored_model_state)
     assert pred_orig.shape == pred_restored.shape
     chex.assert_trees_all_close(pred_orig, pred_restored)
     mgr.close()

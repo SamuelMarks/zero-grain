@@ -807,8 +807,8 @@ def test_remaining_pure_and_boundary_branches(tmp_path: Path) -> None:
 
     import numpy as np
     import zero_chex
-    from zero_flax import nnx
 
+    from tests.conftest import Param
     from zero_grain import (
         DatasetOptions,
         MapWithIndexOperation,
@@ -961,8 +961,8 @@ def test_remaining_pure_and_boundary_branches(tmp_path: Path) -> None:
     # 4. _tree.py inhomogeneous nested leaf errors across FlaxVariable, chex.dataclass, dict, NamedTuple, tuple, pad
     j2 = JaxArray(compiler_array([1.0, 2.0], dtype=CompilerDType.float32))
     j3 = JaxArray(compiler_array([1.0, 2.0, 3.0], dtype=CompilerDType.float32))
-    v2 = nnx.Param(j2)
-    v3 = nnx.Param(j3)
+    v2 = Param(j2)
+    v3 = Param(j3)
     assert isinstance(collate_elements_result([v2, v3]), Err)
 
     @zero_chex.dataclass

@@ -2,5 +2,4 @@ ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/down
 ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl
 zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl
 zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl
-zero-flax @ https://github.com/SamuelMarks/zero-flax/releases/download/v0.12.12/zero_flax-0.12.12-py3-none-any.whl
 zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl

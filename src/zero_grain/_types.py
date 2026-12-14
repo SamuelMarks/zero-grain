@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Protocol, TypeAlias, TypedDict, TypeGuard, TypeVar, Union, runtime_checkable
 
 from ml_switcheroo_compiler.contracts import CheckedIso
@@ -13,13 +13,6 @@ from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
 from ml_switcheroo_compiler.core.tensor import TensorConfig as CompilerTensorConfig
 from ml_switcheroo_ir import Ok, Result
-from zero_flax.core import FrozenDict
-from zero_flax.nnx import Rngs as FlaxRngs
-from zero_flax.nnx import RngStream as FlaxRngStream
-from zero_flax.nnx import State as FlaxState
-from zero_flax.nnx import Variable as FlaxVariable
-from zero_flax.nnx.variables import VariableBase as FlaxVariableBase
-from zero_flax.types import ArrayProtocol as FlaxArrayProtocol
 from zero_jax._algebra.dialect import ZERO_JAX_TENSOR_ISO
 from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
 from zero_jax.numpy import ndarray as JaxArray
@@ -147,6 +140,218 @@ class ArrayProtocol(Protocol):
 
         Returns:
             DTypeSpec: Data type object, string, or scalar type.
+        """
+
+
+FlaxArrayProtocol: TypeAlias = ArrayProtocol
+
+
+@runtime_checkable
+class FrozenDict(Protocol):
+    """Structural protocol for immutable Flax-compatible ``FrozenDict`` mappings."""
+
+    def __init__(self, mapping: Mapping[str, ElementTree]) -> None:
+        """Initialize the frozen dictionary from ``mapping``.
+
+        Args:
+            mapping (Mapping[str, ElementTree]): Source key-to-value mapping.
+        """
+
+    def unfreeze(self) -> Mapping[str, ElementTree]:
+        """Return a mutable or unfrozen shallow mapping copy of the entries.
+
+        Returns:
+            Mapping[str, ElementTree]: Unfrozen key-to-value mapping.
+        """
+
+    def items(self) -> Iterable[tuple[str, ElementTree]]:
+        """Return an iterable view over ``(key, value)`` pairs.
+
+        Returns:
+            Iterable[tuple[str, ElementTree]]: Key-value entry pairs.
+        """
+
+    def __getitem__(self, key: str) -> ElementTree:
+        """Return the entry value associated with ``key``.
+
+        Args:
+            key (str): Mapping key to look up.
+
+        Returns:
+            ElementTree: Value stored under ``key``.
+        """
+
+    def __iter__(self) -> Iterator[str]:
+        """Return an iterator over keys in the frozen mapping.
+
+        Returns:
+            Iterator[str]: Key iterator.
+        """
+
+    def __len__(self) -> int:
+        """Return the number of entries in the frozen mapping.
+
+        Returns:
+            int: Entry count.
+        """
+
+
+@runtime_checkable
+class FlaxState(Protocol):
+    """Structural protocol for Flax NNX-compatible ``State`` mappings."""
+
+    def __init__(self, mapping: Mapping[str, ElementTree]) -> None:
+        """Initialize the state container from ``mapping``.
+
+        Args:
+            mapping (Mapping[str, ElementTree]): Initial state key-to-value mapping.
+        """
+
+    def flat_state(self) -> Mapping[str, ElementTree]:
+        """Return a flattened mapping representation of the state entries.
+
+        Returns:
+            Mapping[str, ElementTree]: Flattened state mapping.
+        """
+
+    def items(self) -> Iterable[tuple[str, ElementTree]]:
+        """Return an iterable view over ``(key, value)`` state entries.
+
+        Returns:
+            Iterable[tuple[str, ElementTree]]: Key-value state pairs.
+        """
+
+    def update(self, values: Mapping[str, ElementTree]) -> None:
+        """Update state entries in place from ``values``.
+
+        Args:
+            values (Mapping[str, ElementTree]): Mapping of state updates to apply.
+        """
+
+    def __getitem__(self, key: str) -> ElementTree:
+        """Return the state entry associated with ``key``.
+
+        Args:
+            key (str): State entry key.
+
+        Returns:
+            ElementTree: Value or nested state stored under ``key``.
+        """
+
+    def __iter__(self) -> Iterator[str]:
+        """Return an iterator over top-level state keys.
+
+        Returns:
+            Iterator[str]: State key iterator.
+        """
+
+    def __len__(self) -> int:
+        """Return the number of top-level entries in the state mapping.
+
+        Returns:
+            int: Top-level entry count.
+        """
+
+
+@runtime_checkable
+class FlaxVariableBase(Protocol):
+    """Structural protocol for Flax NNX variable wrapper base containers."""
+
+    def __init__(self, value: ElementTree, **kwargs: ElementTree) -> None:
+        """Initialize the variable wrapper with ``value`` and optional metadata.
+
+        Args:
+            value (ElementTree): Wrapped variable payload.
+            **kwargs (ElementTree): Optional variable metadata attributes.
+        """
+
+    @property
+    def value(self) -> ElementTree:
+        """Return the wrapped variable payload.
+
+        Returns:
+            ElementTree: Current variable payload.
+        """
+
+    def replace(self, value: ElementTree, **kwargs: ElementTree) -> FlaxVariableBase:
+        """Return a new variable container with updated ``value`` and metadata.
+
+        Args:
+            value (ElementTree): Replacement variable payload.
+            **kwargs (ElementTree): Updated metadata attributes.
+
+        Returns:
+            FlaxVariableBase: Reconstructed variable container.
+        """
+
+    def copy(self) -> FlaxVariableBase:
+        """Return a shallow copy of the variable container.
+
+        Returns:
+            FlaxVariableBase: Copied variable container.
+        """
+
+
+@runtime_checkable
+class FlaxVariable(FlaxVariableBase, Protocol):
+    """Structural protocol for Flax NNX ``Variable`` and ``Param`` wrappers."""
+
+    def replace(self, value: ElementTree, **kwargs: ElementTree) -> FlaxVariable:
+        """Return a new variable container with updated ``value`` and metadata.
+
+        Args:
+            value (ElementTree): Replacement variable payload.
+            **kwargs (ElementTree): Updated metadata attributes.
+
+        Returns:
+            FlaxVariable: Reconstructed variable container.
+        """
+
+    def copy(self) -> FlaxVariable:
+        """Return a shallow copy of the variable container.
+
+        Returns:
+            FlaxVariable: Copied variable container.
+        """
+
+
+@runtime_checkable
+class FlaxRngStream(Protocol):
+    """Structural protocol for a stateful Flax-compatible PRNG stream."""
+
+    @property
+    def key(self) -> JaxArray:
+        """Return the current PRNG key array of the stream.
+
+        Returns:
+            JaxArray: Current 2-element PRNG key array.
+        """
+
+    def __call__(self) -> JaxArray:
+        """Split internal stream state and return a fresh PRNG subkey.
+
+        Returns:
+            JaxArray: Newly derived 2-element PRNG subkey.
+        """
+
+
+@runtime_checkable
+class FlaxRngs(Protocol):
+    """Structural protocol for a multi-stream Flax-compatible ``Rngs`` container."""
+
+    @property
+    def default(self) -> FlaxRngStream:
+        """Return the default PRNG stream.
+
+        Returns:
+            FlaxRngStream: Default PRNG stream instance.
+        """
+
+    def __call__(self) -> JaxArray:
+        """Draw a fresh PRNG subkey from the default stream.
+
+        Returns:
+            JaxArray: Newly derived 2-element PRNG subkey.
         """
 
 
@@ -800,6 +1005,7 @@ __all__ = [
     "DataclassProtocol",
     "ElementTree",
     "FlaggedArrayProtocol",
+    "FlaxArrayProtocol",
     "FlaxRngStream",
     "FlaxRngs",
     "FlaxState",

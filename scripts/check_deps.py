@@ -39,7 +39,6 @@ ALLOWED_ECOSYSTEM_PACKAGES: frozenset[str] = frozenset(
         "ml_switcheroo_ir",
         "pydantic",
         "zero_chex",
-        "zero_flax",
         "zero_grain",
         "zero_jax",
         "zero_optax",
@@ -47,7 +46,7 @@ ALLOWED_ECOSYSTEM_PACKAGES: frozenset[str] = frozenset(
     }
 )
 
-FORBIDDEN_PACKAGES: frozenset[str] = frozenset({"ml_switcheroo"})
+FORBIDDEN_PACKAGES: frozenset[str] = frozenset({"ml_switcheroo", "zero_flax"})
 
 STD_LIB: frozenset[str] = PURE_STD_LIB | ALLOWED_ECOSYSTEM_PACKAGES
 

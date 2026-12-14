@@ -28,8 +28,6 @@ from ml_switcheroo_ir import (
     nonempty_semigroup,
 )
 from zero_chex.types import ZeroArray
-from zero_flax.core import FrozenEntry
-from zero_flax.nnx.state import StateEntry
 
 from zero_grain._errors import (
     BatchStructureMismatchFault,
@@ -47,7 +45,6 @@ from zero_grain._types import (
     ElementTree,
     FlaxState,
     FlaxVariable,
-    FlaxVariableBase,
     FrozenDict,
     JaxArray,
     MappableDataclassProtocol,
@@ -143,38 +140,38 @@ def traverse_compiler_tree_validation(
     return tree_traverse_validation(nonempty_semigroup(), fn, tree)
 
 
-def _build_flax_state(d: Mapping[str, ElementTree]) -> ElementTree:
-    """Construct a ``FlaxState`` from a mapping of ``ElementTree`` entries.
+def _reconstruct_flax_state(
+    instance: FlaxState,
+    entries: Mapping[str, ElementTree],
+) -> ElementTree:
+    """Reconstruct a ``FlaxState`` container of ``type(instance)`` from ``entries``.
 
     Args:
-        d (Mapping[str, ElementTree]): Source mapping.
+        instance (FlaxState): Template state container providing the runtime class.
+        entries (Mapping[str, ElementTree]): Updated state mapping entries.
 
     Returns:
-        ElementTree: Constructed ``FlaxState`` instance.
+        ElementTree: Reconstructed ``FlaxState`` instance.
     """
-    entries: dict[str, StateEntry] = {
-        k: v
-        for k, v in d.items()
-        if isinstance(v, (FlaxVariableBase, JaxArray, CompilerTensor, int, float, bool, str, FlaxState))
-    }
-    return FlaxState(entries)
+    cls: type[FlaxState] = type(instance)
+    return cls(entries)
 
 
-def _build_frozen_dict(d: Mapping[str, ElementTree]) -> ElementTree:
-    """Construct a ``FrozenDict`` from a mapping of ``ElementTree`` entries.
+def _reconstruct_frozen_dict(
+    instance: FrozenDict,
+    entries: Mapping[str, ElementTree],
+) -> ElementTree:
+    """Reconstruct a ``FrozenDict`` container of ``type(instance)`` from ``entries``.
 
     Args:
-        d (Mapping[str, ElementTree]): Source mapping.
+        instance (FrozenDict): Template frozen dictionary providing the runtime class.
+        entries (Mapping[str, ElementTree]): Updated mapping entries.
 
     Returns:
-        ElementTree: Constructed ``FrozenDict`` instance.
+        ElementTree: Reconstructed ``FrozenDict`` instance.
     """
-    entries: dict[str, FrozenEntry] = {
-        k: v
-        for k, v in d.items()
-        if isinstance(v, (JaxArray, CompilerTensor, int, float, bool, str, bytes, complex, FrozenDict))
-    }
-    return FrozenDict(entries)
+    cls: type[FrozenDict] = type(instance)
+    return cls(entries)
 
 
 def _reconstruct_mappable_dataclass(
@@ -406,9 +403,9 @@ def collate_elements_result(
                 return sub_res
             result_dict[key] = sub_res.value
         if isinstance(first, FlaxState):
-            return Ok(_build_flax_state(result_dict))
+            return Ok(_reconstruct_flax_state(first, result_dict))
         if isinstance(first, FrozenDict):
-            return Ok(_build_frozen_dict(result_dict))
+            return Ok(_reconstruct_frozen_dict(first, result_dict))
         return Ok(result_dict)
 
     if is_namedtuple_instance(first):
@@ -509,9 +506,9 @@ def _zero_like_element(element: ElementTree, pad_value: ScalarElement = 0) -> El
     if isinstance(element, Mapping):
         zero_dict = {k: _zero_like_element(v, pad_value) for k, v in element.items()}
         if isinstance(element, FlaxState):
-            return _build_flax_state(zero_dict)
+            return _reconstruct_flax_state(element, zero_dict)
         if isinstance(element, FrozenDict):
-            return _build_frozen_dict(zero_dict)
+            return _reconstruct_frozen_dict(element, zero_dict)
         return zero_dict
     if is_namedtuple_instance(element):
         return element._make(_zero_like_element(v, pad_value) for v in element._asdict().values())
@@ -721,9 +718,9 @@ def _map_tree(
     if isinstance(tree, Mapping):
         mapped_dict = {k: _map_tree(fn, v) for k, v in tree.items()}
         if isinstance(tree, FlaxState):
-            return _build_flax_state(mapped_dict)
+            return _reconstruct_flax_state(tree, mapped_dict)
         if isinstance(tree, FrozenDict):
-            return _build_frozen_dict(mapped_dict)
+            return _reconstruct_frozen_dict(tree, mapped_dict)
         return mapped_dict
     if is_namedtuple_instance(tree):
         return tree._make(_map_tree(fn, v) for v in tree._asdict().values())

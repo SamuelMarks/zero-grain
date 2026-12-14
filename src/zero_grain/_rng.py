@@ -106,6 +106,120 @@ def _split_jax_key(key: JaxArray, num: int = 2) -> list[JaxArray]:
     return subkeys
 
 
+def _split_key_via_jax(key: JaxArray, num: int = 2) -> list[JaxArray]:
+    """Split ``key`` into ``num`` subkeys via ``zero_jax.random.split``.
+
+    Args:
+        key (JaxArray): Input 2-element PRNG key array.
+        num (int): Number of subkeys to derive.
+
+    Returns:
+        list[JaxArray]: List of ``num`` 2-element ``JaxArray`` subkeys.
+    """
+    split_raw = zero_jax.random.split(_key_to_compiler_tensor(key), num)
+    rows = split_raw.tolist() if isinstance(split_raw, ZeroJaxToListProtocol) else None
+    return (
+        [
+            _ZERO_JAX_NUMPY_ADAPTER.array(
+                [int(v) if isinstance(v, (int, float)) else 0 for v in row],
+                dtype="uint32",
+            )
+            for row in rows
+            if isinstance(row, Sequence) and not isinstance(row, (str, bytes))
+        ]
+        if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)) and len(rows) == num
+        else _split_jax_key(key, num)
+    )
+
+
+class _GrainRngStream:
+    """Lightweight stateful PRNG stream backed by ``zero_jax.random.split``."""
+
+    def __init__(self, key: JaxArray) -> None:
+        """Initialize the PRNG stream from an initial ``JaxArray`` key.
+
+        Args:
+            key (JaxArray): Initial 2-element PRNG key array.
+        """
+        self._key: JaxArray = key
+
+    @property
+    def key(self) -> JaxArray:
+        """Return the current ``JaxArray`` PRNG key of the stream.
+
+        Returns:
+            JaxArray: Current 2-element PRNG key array.
+        """
+        return self._key
+
+    def __call__(self) -> JaxArray:
+        """Split internal stream state via ``zero_jax.random.split`` and return a subkey.
+
+        Returns:
+            JaxArray: Newly derived 2-element PRNG subkey.
+        """
+        pair = _split_key_via_jax(self._key, 2)
+        self._key = pair[0]
+        return pair[1]
+
+
+class _GrainRngs:
+    """Lightweight 3-stream ``(default, params, dropout)`` PRNG container satisfying ``FlaxRngs``."""
+
+    def __init__(
+        self,
+        default: JaxArray,
+        *,
+        params: JaxArray,
+        dropout: JaxArray,
+    ) -> None:
+        """Initialize ``default``, ``params``, and ``dropout`` PRNG streams.
+
+        Args:
+            default (JaxArray): Initial PRNG key for the ``default`` stream.
+            params (JaxArray): Initial PRNG key for the ``params`` stream.
+            dropout (JaxArray): Initial PRNG key for the ``dropout`` stream.
+        """
+        self._default = _GrainRngStream(default)
+        self._params = _GrainRngStream(params)
+        self._dropout = _GrainRngStream(dropout)
+
+    @property
+    def default(self) -> FlaxRngStream:
+        """Return the ``default`` PRNG stream.
+
+        Returns:
+            FlaxRngStream: Default PRNG stream.
+        """
+        return self._default
+
+    @property
+    def params(self) -> FlaxRngStream:
+        """Return the ``params`` PRNG stream.
+
+        Returns:
+            FlaxRngStream: Parameter initialization PRNG stream.
+        """
+        return self._params
+
+    @property
+    def dropout(self) -> FlaxRngStream:
+        """Return the ``dropout`` PRNG stream.
+
+        Returns:
+            FlaxRngStream: Dropout PRNG stream.
+        """
+        return self._dropout
+
+    def __call__(self) -> JaxArray:
+        """Draw a fresh PRNG subkey from the ``default`` stream.
+
+        Returns:
+            JaxArray: Newly derived 2-element PRNG subkey.
+        """
+        return self._default()
+
+
 @functools.lru_cache(maxsize=256)
 def _seed_seq_generate(seed: int, rounds: int) -> tuple[int, ...]:
     """Generate ``rounds`` 32-bit unsigned round keys matching C++ ``std::seed_seq{seed}.generate``.
@@ -393,17 +507,16 @@ class DeterministicGenerator(RNGGeneratorProtocol):
         return subkey
 
     def flax_rngs(self) -> FlaxRngs:
-        """Return a ``zero_flax.nnx.Rngs`` container initialized from ``self.jax_key()``.
+        """Return a 3-stream ``FlaxRngs`` container initialized from ``self.jax_key()``.
 
-        Populates ``default``, ``params``, and ``dropout`` streams so ``zero_flax.nnx``
-        modules (such as ``Dropout`` or ``Linear``) can be invoked directly inside
-        stochastic data transforms.
+        Populates ``default``, ``params``, and ``dropout`` streams backed by
+        ``zero_jax.random.split`` for stochastic data transforms.
 
         Returns:
-            FlaxRngs: Initialized ``zero_flax.nnx.Rngs`` container.
+            FlaxRngs: Initialized 3-stream ``FlaxRngs`` container.
         """
-        split_keys = _split_jax_key(self.jax_key(), 3)
-        return FlaxRngs(split_keys[0], params=split_keys[1], dropout=split_keys[2])
+        split_keys = _split_key_via_jax(self.jax_key(), 3)
+        return _GrainRngs(split_keys[0], params=split_keys[1], dropout=split_keys[2])
 
     def __repr__(self) -> str:
         """Return the string representation matching NumPy Generator format.
@@ -626,6 +739,8 @@ __all__ = [
     "DETERMINISTIC_GENERATOR_EQ",
     "DeterministicGenerator",
     "GRAIN_RNG_DISCIPLINE",
+    "_GrainRngStream",
+    "_GrainRngs",
     "_extract_array_seed",
     "_resolve_seed_int",
     "create_rng",

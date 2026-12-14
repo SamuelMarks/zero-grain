@@ -154,8 +154,6 @@ module = [
     "ml_ecosystem_snapshots.*",
     "zero_chex",
     "zero_chex.*",
-    "zero_flax",
-    "zero_flax.*",
     "zero_jax",
     "zero_jax.*",
     "zero_optax",

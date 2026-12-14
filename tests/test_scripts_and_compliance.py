@@ -1144,10 +1144,10 @@ def test_scripts_execution(tmp_path: Path) -> None:
     assert "./setup_dev_env.sh --exec" in pre_commit_text
     reqs_runtime_text = Path("requirements.txt").read_text(encoding="utf-8")
     assert "git+https://github.com/SamuelMarks/zero-" not in reqs_runtime_text
+    assert "zero-flax" not in reqs_runtime_text
     for expected_whl in (
         "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl",
         "https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl",
-        "https://github.com/SamuelMarks/zero-flax/releases/download/v0.12.12/zero_flax-0.12.12-py3-none-any.whl",
         "https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl",
     ):
         assert expected_whl in reqs_runtime_text
@@ -1215,21 +1215,21 @@ def test_upgraded_scripts_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     sample_src = tmp_path / "src_sample"
     sample_src.mkdir()
     (sample_src / "good.py").write_text(
-        "import os\nimport zero_grain\nimport zero_flax\nfrom ml_switcheroo_ir import Ok\n",
+        "import os\nimport zero_grain\nimport zero_optax\nfrom ml_switcheroo_ir import Ok\n",
         encoding="utf-8",
     )
     (sample_src / "bad_syntax.py").write_text("def broken(:\n", encoding="utf-8")
-    (sample_src / "forbidden_ml.py").write_text("import ml_switcheroo\n", encoding="utf-8")
-    assert len(check_deps.check_file(sample_src / "forbidden_ml.py")) == 1
+    (sample_src / "forbidden_ml.py").write_text("import ml_switcheroo\nimport zero_flax\n", encoding="utf-8")
+    assert len(check_deps.check_file(sample_src / "forbidden_ml.py")) == 2
 
     used_mods = check_deps.collect_imported_modules(sample_src)
-    assert "zero_flax" in used_mods and "ml_switcheroo_ir" in used_mods
+    assert "zero_optax" in used_mods and "ml_switcheroo_ir" in used_mods
 
     manifest_errs = check_deps.check_manifest_used_deps(reqs_file, sample_src)
     assert any("Forbidden package 'ml_switcheroo'" in e for e in manifest_errs)
     assert any("Unapproved non-test dependency 'unapproved_pkg'" in e for e in manifest_errs)
     assert any("Unused runtime dependency 'zero_jax'" in e for e in manifest_errs)
-    assert any("Imported external module 'zero_flax'" in e for e in manifest_errs)
+    assert any("Imported external module 'zero_optax'" in e for e in manifest_errs)
 
     bad_work_dir = tmp_path / "bad_work"
     (bad_work_dir / "src").mkdir(parents=True)
