@@ -9,18 +9,25 @@ REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 _is_ready_venv() {
   local venv_dir="$1"
   [ -x "$venv_dir/bin/python3" ] || return 1
-  if [ -f "$venv_dir/.ready_v0216" ]; then
+  if [ -f "$venv_dir/.ready_v0216_wheels" ]; then
     [ -x "$venv_dir/bin/ruff" ] || command -v ruff >/dev/null 2>&1 || return 1
     return 0
   fi
   "$venv_dir/bin/python3" -c '
+from pathlib import Path
 import sys
 if sys.version_info < (3, 10):
     raise SystemExit(1)
 import absl, cdd, griffe, interrogate, ml_ecosystem_snapshots, ml_switcheroo_compiler, ml_switcheroo_ir, mypy, numpy, parameterized, pydantic, pytest, pytest_cov
+import zero_chex, zero_flax, zero_grain, zero_jax, zero_optax, zero_orbax
+prefix = Path(sys.prefix).resolve()
+for mod in (zero_chex, zero_flax, zero_jax, zero_optax, zero_orbax):
+    mod_file = mod.__file__
+    if mod_file is None or not Path(mod_file).resolve().is_relative_to(prefix):
+        raise SystemExit(1)
 ' >/dev/null 2>&1 || return 1
   [ -x "$venv_dir/bin/ruff" ] || command -v ruff >/dev/null 2>&1 || return 1
-  touch "$venv_dir/.ready_v0216" 2>/dev/null || true
+  touch "$venv_dir/.ready_v0216_wheels" 2>/dev/null || true
   return 0
 }
 
@@ -35,7 +42,7 @@ _bootstrap_cache_venv() {
 
   if [ -n "$uv_bin" ]; then
     "$uv_bin" venv --seed --python 3.12 --clear "$cache_venv" >/dev/null
-    grep -vhE '^(#|-r|ml-ecosystem-snapshots|$)' "$REPO_ROOT/requirements-test.txt" "$REPO_ROOT/requirements-dev.txt" | \
+    grep -vhE '^(#|-r|ml-ecosystem-snapshots|zero-|$)' "$REPO_ROOT/requirements-test.txt" "$REPO_ROOT/requirements-dev.txt" | \
       "$uv_bin" pip install --python "$cache_venv/bin/python" --quiet -r /dev/stdin
     if [ -d "$REPO_ROOT/../griffe/packages/griffelib" ]; then
       "$uv_bin" pip install --python "$cache_venv/bin/python" --quiet --no-deps \
@@ -48,13 +55,8 @@ _bootstrap_cache_venv() {
         "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
         "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
     fi
-    grep -h '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-test.txt" | \
+    grep -hE '^(ml-ecosystem-snapshots|zero-)' "$REPO_ROOT/requirements.txt" "$REPO_ROOT/requirements-test.txt" | \
       "$uv_bin" pip install --python "$cache_venv/bin/python" --quiet --no-deps -r /dev/stdin
-    for repo in zero-jax zero-chex zero-flax zero-optax zero-orbax; do
-      if [ -d "$REPO_ROOT/../$repo" ]; then
-        "$cache_venv/bin/pip" install --quiet --no-build-isolation --no-deps -e "$REPO_ROOT/../$repo"
-      fi
-    done
     "$cache_venv/bin/pip" install --quiet --no-build-isolation --no-deps -e "$REPO_ROOT"
   else
     local py_bin=""
@@ -70,19 +72,14 @@ _bootstrap_cache_venv() {
     fi
     "$py_bin" -m venv "$cache_venv"
     "$cache_venv/bin/pip" install --quiet --upgrade pip
-    grep -vhE '^(#|-r|ml-ecosystem-snapshots|$)' "$REPO_ROOT/requirements-test.txt" "$REPO_ROOT/requirements-dev.txt" | \
+    grep -vhE '^(#|-r|ml-ecosystem-snapshots|zero-|$)' "$REPO_ROOT/requirements-test.txt" "$REPO_ROOT/requirements-dev.txt" | \
       "$cache_venv/bin/pip" install --quiet -r /dev/stdin
     "$cache_venv/bin/pip" install --quiet --ignore-requires-python --no-deps \
       "griffelib @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffelib" \
       "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
       "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
-    grep -h '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-test.txt" | \
+    grep -hE '^(ml-ecosystem-snapshots|zero-)' "$REPO_ROOT/requirements.txt" "$REPO_ROOT/requirements-test.txt" | \
       "$cache_venv/bin/pip" install --quiet --no-deps -r /dev/stdin
-    for repo in zero-jax zero-chex zero-flax zero-optax zero-orbax; do
-      if [ -d "$REPO_ROOT/../$repo" ]; then
-        "$cache_venv/bin/pip" install --quiet --no-build-isolation --no-deps -e "$REPO_ROOT/../$repo"
-      fi
-    done
     "$cache_venv/bin/pip" install --quiet --no-build-isolation --no-deps -e "$REPO_ROOT"
   fi
 }
@@ -92,8 +89,6 @@ if [ "${1:-}" = "--exec" ]; then
   ACTIVE_VENV=""
   if _is_ready_venv "$REPO_ROOT/.venv"; then
     ACTIVE_VENV="$REPO_ROOT/.venv"
-  elif _is_ready_venv "$REPO_ROOT/../zero-jax/.venv"; then
-    ACTIVE_VENV="$REPO_ROOT/../zero-jax/.venv"
   else
     CACHE_BASE="${PRE_COMMIT_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/pre-commit}"
     mkdir -p "$CACHE_BASE"
@@ -114,13 +109,13 @@ if [ "${1:-}" = "--exec" ]; then
   fi
 
   export PATH="$ACTIVE_VENV/bin:/opt/homebrew/bin:$HOME/.local/bin:$PATH"
-  export PYTHONPATH="$REPO_ROOT:$REPO_ROOT/src:$REPO_ROOT/../zero-orbax/src:$REPO_ROOT/../zero-chex/src:$REPO_ROOT/../zero-jax/src:$REPO_ROOT/../zero-flax/src:$REPO_ROOT/../zero-optax/src${PYTHONPATH:+:$PYTHONPATH}"
+  export PYTHONPATH="$REPO_ROOT:$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
   exec "$@"
 fi
 
 echo "Setting up local editable environment..."
 pip uninstall -y ml-switcheroo >/dev/null 2>&1 || true
-grep -vhE '^(#|-r|ml-ecosystem-snapshots|$)' "$REPO_ROOT/requirements-test.txt" "$REPO_ROOT/requirements-dev.txt" | \
+grep -vhE '^(#|-r|ml-ecosystem-snapshots|zero-|$)' "$REPO_ROOT/requirements-test.txt" "$REPO_ROOT/requirements-dev.txt" | \
   pip install -r /dev/stdin
 if [ -d "../griffe/packages/griffelib" ]; then
   pip install --no-deps -e ../griffe/packages/griffelib -e ../griffe/packages/griffecli -e ../griffe
@@ -130,12 +125,7 @@ else
     "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
     "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
 fi
-grep -h '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-test.txt" | \
-  pip install --no-deps -r /dev/stdin || pip install --no-deps -e ../ml-ecosystem-snapshots
-for repo in zero-jax zero-chex zero-flax zero-optax zero-orbax; do
-  if [ -d "../$repo" ]; then
-    pip install --no-build-isolation --no-deps -e "../$repo"
-  fi
-done
+grep -hE '^(ml-ecosystem-snapshots|zero-)' "$REPO_ROOT/requirements.txt" "$REPO_ROOT/requirements-test.txt" | \
+  pip install --no-deps -r /dev/stdin
 pip install --no-build-isolation --no-deps -e .
 echo "Done!"

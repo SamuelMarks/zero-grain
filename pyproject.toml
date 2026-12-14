@@ -99,14 +99,6 @@ exclude_lines = [
 pythonpath = [
     ".",
     "src",
-    "../zero-orbax/src",
-    "../zero-chex/src",
-    "../zero-jax/src",
-    "../zero-flax/src",
-    "../zero-optax/src",
-    "../ml-switcheroo-ir/src",
-    "../ml-switcheroo-compiler/src",
-    "../ml-ecosystem-snapshots/src",
 ]
 
 [tool.mypy]
@@ -114,14 +106,6 @@ python_version = "3.10"
 mypy_path = [
     ".",
     "src",
-    "../zero-orbax/src",
-    "../zero-chex/src",
-    "../zero-jax/src",
-    "../zero-flax/src",
-    "../zero-optax/src",
-    "../ml-switcheroo-ir/src",
-    "../ml-switcheroo-compiler/src",
-    "../ml-ecosystem-snapshots/src",
 ]
 explicit_package_bases = true
 files = ["src", "tests", "scripts"]

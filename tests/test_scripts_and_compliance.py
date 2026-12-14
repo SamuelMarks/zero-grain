@@ -1133,15 +1133,31 @@ def test_scripts_execution(tmp_path: Path) -> None:
     assert "--strict-v009" in ci_text and "check_function_coverage.py" in ci_text
     assert "pip install -r requirements.txt" not in ci_text
     assert "requirements-test.txt requirements-dev.txt" in ci_text
+    assert "SamuelMarks/zero-" not in ci_text and "../zero-" not in ci_text
     assert "--verify-runtime-closure" in ci_text
     assert "refs/tags/v" in ci_text and "softprops/action-gh-release@v3" in ci_text
     assert "dist/*-py3-none-any.whl" in ci_text
     dev_env_text = Path("setup_dev_env.sh").read_text(encoding="utf-8")
     assert "--exec" in dev_env_text and "requirements-dev.txt" in dev_env_text
+    assert "../zero-" not in dev_env_text
     pre_commit_text = Path(".pre-commit-config.yaml").read_text(encoding="utf-8")
     assert "./setup_dev_env.sh --exec" in pre_commit_text
+    reqs_runtime_text = Path("requirements.txt").read_text(encoding="utf-8")
+    assert "git+https://github.com/SamuelMarks/zero-" not in reqs_runtime_text
+    for expected_whl in (
+        "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl",
+        "https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl",
+        "https://github.com/SamuelMarks/zero-flax/releases/download/v0.12.12/zero_flax-0.12.12-py3-none-any.whl",
+        "https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl",
+    ):
+        assert expected_whl in reqs_runtime_text
     reqs_test_text = Path("requirements-test.txt").read_text(encoding="utf-8")
     assert "zero-flax @" not in reqs_test_text and "cdd-0.0.99rc46-py3-none-any.whl" in reqs_test_text
+    assert "git+https://github.com/SamuelMarks/zero-" not in reqs_test_text
+    assert (
+        "https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl"
+        in reqs_test_text
+    )
     reqs_dev_text = Path("requirements-dev.txt").read_text(encoding="utf-8")
     assert "-r requirements-test.txt" in reqs_dev_text and "hatch-requirements-txt" in reqs_dev_text
 
