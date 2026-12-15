@@ -45,6 +45,7 @@ from zero_grain._stages import (
 )
 from zero_grain._tree import spec_like
 from zero_grain._types import (
+    _ZERO_JAX_NUMPY_ADAPTER,
     ArrayProtocol,
     CheckpointStateDict,
     CompilerTensor,
@@ -275,7 +276,10 @@ def _extract_weight_float(raw_val: float | int | CompilerTensor | ArrayProtocol)
     Returns:
         float: Validated non-negative finite weight float.
     """
-    zero_chex.assert_tree_all_finite(raw_val, exception_type=ValueError)
+    chex_val: float | int | CompilerTensor | JaxArray = (
+        _ZERO_JAX_NUMPY_ADAPTER.asarray(raw_val) if isinstance(raw_val, ArrayProtocol) else raw_val
+    )
+    zero_chex.assert_tree_all_finite(chex_val, exception_type=ValueError)
     f_val = raise_grain_boundary(extract_weight_float_result(raw_val))
     zero_chex.assert_scalar_non_negative(
         f_val,

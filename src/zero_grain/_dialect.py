@@ -1,4 +1,4 @@
-"""ml-switcheroo-compiler v0.0.4 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-grain."""
+"""ml-switcheroo-compiler v0.0.5 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-grain."""
 
 from __future__ import annotations
 

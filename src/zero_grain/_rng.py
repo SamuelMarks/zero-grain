@@ -117,7 +117,7 @@ def _split_key_via_jax(key: JaxArray, num: int = 2) -> list[JaxArray]:
         list[JaxArray]: List of ``num`` 2-element ``JaxArray`` subkeys.
     """
     split_raw = zero_jax.random.split(_key_to_compiler_tensor(key), num)
-    rows = split_raw.tolist() if isinstance(split_raw, ZeroJaxToListProtocol) else None
+    rows = split_raw.tolist()
     return (
         [
             _ZERO_JAX_NUMPY_ADAPTER.array(

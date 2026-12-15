@@ -53,6 +53,7 @@ from zero_grain._types import (
     ZeroArrayProtocol,
     _infer_nested_list_and_shape,
     _make_zero_nested_list,
+    concrete_shape,
     dtype_name,
     get_numpy_module,
     is_dataclass_instance,
@@ -230,15 +231,16 @@ def convert_leaf_batch_result(
                 jax_items.append(_ZERO_JAX_NUMPY_ADAPTER.asarray(item))
             else:
                 return Ok(list(batch))
-        first_shape = jax_items[0].shape
+        first_shape = concrete_shape(jax_items[0].shape)
         rank = len(first_shape)
         if rank > 0:
             for arr in jax_items:
-                if len(arr.shape) != rank or arr.shape != first_shape:
+                arr_shape = concrete_shape(arr.shape)
+                if len(arr_shape) != rank or arr_shape != first_shape:
                     return Err(
                         InhomogeneousBatchShapeFault(
                             expected_shape=first_shape,
-                            actual_shape=arr.shape,
+                            actual_shape=arr_shape,
                         )
                     )
             zero_chex.assert_equal_shape_prefix(jax_items, rank, exception_type=ValueError)
@@ -260,7 +262,7 @@ def convert_leaf_batch_result(
         ]
         res_zero: ZeroArrayProtocol = ZeroArray(
             flat_data,
-            shape=(len(batch), *first.shape),
+            shape=(len(batch), *concrete_shape(first.shape)),
             dtype=dtype_name(first.dtype),
         )
         zero_chex.assert_axis_dimension(res_zero, 0, len(batch), exception_type=ValueError)
@@ -528,7 +530,7 @@ def _zero_like_element(element: ElementTree, pad_value: ScalarElement = 0) -> El
         return CompilerTensor(zeros_payload, CompilerTensorConfig(tensor_shape, target_dt, CompilerDevice("cpu")))
     if isinstance(element, ZeroArrayProtocol):
         zero_arr: ZeroArrayProtocol = ZeroArray.zeros(
-            element.shape,
+            concrete_shape(element.shape),
             dtype=dtype_name(element.dtype),
         )
         return zero_arr

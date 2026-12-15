@@ -2053,15 +2053,14 @@ def test_full_zero_ecosystem_pipeline_and_checkpoint_integration(tmp_path: Path)
             x_val = sample["x"]
             y_val = sample["y"]
             if isinstance(x_val, JaxArray) and isinstance(y_val, JaxArray):
-                from ml_switcheroo_compiler import ops as compiler_ops
-                from ml_switcheroo_compiler.ops.random_stateless import stateless_random_normal
+                from zero_grain._types import concrete_shape
 
-                from zero_grain._rng import _key_to_compiler_tensor
-
-                noise_t = stateless_random_normal(x_val.shape, _key_to_compiler_tensor(rng.jax_key()), dtype="float32")
-                if isinstance(noise_t, CompilerTensor):
-                    scaled_noise = compiler_ops.multiply(noise_t, 0.01)
-                    return {"x": x_val + scaled_noise, "y": y_val}
+                noise_arr = zero_jax.random.normal(
+                    rng.jax_key(),
+                    shape=concrete_shape(x_val.shape),
+                    dtype="float32",
+                )
+                return {"x": x_val + noise_arr * 0.01, "y": y_val}
         return sample
 
     ds_a: MapDataset[ElementTree] = (

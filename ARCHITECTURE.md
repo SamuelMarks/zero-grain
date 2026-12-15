@@ -135,7 +135,7 @@ To provide clear error messages and allow for framework-specific syntactic rewri
 
 ---
 
-## `zero-grain` Haskell-Inspired Pure Algebraic Core (`v0.0.9` / `v0.0.4`)
+## `zero-grain` Haskell-Inspired Pure Algebraic Core (`v0.0.10` / `v0.0.5`)
 
 While `zero_grain`, `zero_grain.python`, and `zero_grain.experimental` preserve 100% upstream Google Grain API and boundary exception parity, the internal implementation separates an imperative public boundary shell from a pure algebraic core:
 

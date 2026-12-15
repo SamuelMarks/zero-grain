@@ -386,7 +386,7 @@ def _leaf_sequence_length(leaf: ElementTree) -> int:
         int: Leading sequence dimension length (1 for scalars).
     """
     if is_ndarray_instance(leaf):
-        return int(leaf.shape[0]) if len(leaf.shape) > 0 else 1
+        return int(str(leaf.shape[0])) if len(leaf.shape) > 0 else 1
     if isinstance(leaf, (list, tuple)):
         return len(leaf)
     return 1

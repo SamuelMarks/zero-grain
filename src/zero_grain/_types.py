@@ -15,6 +15,7 @@ from ml_switcheroo_compiler.core.tensor import TensorConfig as CompilerTensorCon
 from ml_switcheroo_ir import Ok, Result
 from zero_jax._algebra.dialect import ZERO_JAX_TENSOR_ISO
 from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
+from zero_jax._types import ShapeDim as JaxShapeDim
 from zero_jax.numpy import ndarray as JaxArray
 
 from zero_grain._errors import GrainDomainError, UnsupportedArrayConversionFault
@@ -114,16 +115,28 @@ class ArrayFlagsProtocol(Protocol):
         """
 
 
+def concrete_shape(raw_shape: Sequence[JaxShapeDim]) -> tuple[int, ...]:
+    """Normalize a ``zero_jax`` or ``ArrayProtocol`` shape sequence into concrete ``int`` dimensions.
+
+    Args:
+        raw_shape (Sequence[JaxShapeDim]): Raw shape tuple containing concrete or symbolic dimensions.
+
+    Returns:
+        tuple[int, ...]: Concrete integer shape tuple.
+    """
+    return tuple(int(str(d)) for d in raw_shape)
+
+
 @runtime_checkable
 class ArrayProtocol(Protocol):
     """Protocol representing a multidimensional array across NumPy, zero-jax, ZeroArray, and CompilerTensor."""
 
     @property
-    def shape(self) -> tuple[int, ...]:
+    def shape(self) -> tuple[JaxShapeDim, ...]:
         """Return the array dimensions.
 
         Returns:
-            tuple[int, ...]: Shape tuple.
+            tuple[JaxShapeDim, ...]: Shape tuple.
         """
 
     @property
@@ -638,20 +651,21 @@ def _infer_nested_list_and_shape(
         tuple[NestedNumericList, tuple[int, ...], str]: ``(nested_payload, shape, dtype_str)``.
     """
     if isinstance(obj, JaxArray):
+        obj_shape = concrete_shape(obj.shape)
         iso_res = JAX_COMPILER_TENSOR_ISO.to_target(obj)
         raw_data = iso_res.value.data if isinstance(iso_res, Ok) else None
         if isinstance(raw_data, (int, float, bool)):
-            return raw_data, obj.shape, dtype_name(obj.dtype)
+            return raw_data, obj_shape, dtype_name(obj.dtype)
         if isinstance(raw_data, Sequence) and not isinstance(raw_data, (str, bytes)):
             seq_items: list[ElementTree] = [item for item in raw_data if isinstance(item, (int, float, bool, list))]
             seq_res, _, _ = _infer_nested_list_and_shape(seq_items)
-            return seq_res, obj.shape, dtype_name(obj.dtype)
+            return seq_res, obj_shape, dtype_name(obj.dtype)
         listed_jax = array_to_list(obj)
         return (
             [x for x in listed_jax if isinstance(x, (int, float, bool, complex, list))]
             if isinstance(listed_jax, list)
             else (listed_jax if isinstance(listed_jax, (int, float, bool, complex)) else 0),
-            obj.shape,
+            obj_shape,
             dtype_name(obj.dtype),
         )
     if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)):
@@ -780,14 +794,15 @@ class _ZeroJaxNumpyAdapter:
         """
         dt_str = dtype_name(a.dtype)
         target_dt = CompilerDType(dt_str)
+        c_shape = concrete_shape(a.shape)
         np_mod = sys.modules.get("numpy")
         if isinstance(np_mod, NumpyModuleProtocol):
             return JaxArray(
-                CompilerTensor(np_mod.zeros_like(a), CompilerTensorConfig(a.shape, target_dt, CompilerDevice("cpu")))
+                CompilerTensor(np_mod.zeros_like(a), CompilerTensorConfig(c_shape, target_dt, CompilerDevice("cpu")))
             )
         zero_scalar: int | float | bool = False if dt_str == "bool" else (0 if "int" in dt_str else 0.0)
-        zeros_payload = _make_zero_nested_list(a.shape, zero_scalar)
-        return JaxArray(CompilerTensor(zeros_payload, CompilerTensorConfig(a.shape, target_dt, CompilerDevice("cpu"))))
+        zeros_payload = _make_zero_nested_list(c_shape, zero_scalar)
+        return JaxArray(CompilerTensor(zeros_payload, CompilerTensorConfig(c_shape, target_dt, CompilerDevice("cpu"))))
 
     def stack(self, arrays: Sequence[JaxArray], axis: int = 0) -> JaxArray:
         """Stack ``arrays`` along ``axis`` into a new ``JaxArray``.

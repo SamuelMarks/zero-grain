@@ -19,6 +19,7 @@ from zero_grain._types import (
     DTypeProtocol,
     DTypeSpec,
     ElementTree,
+    concrete_shape,
     dtype_name,
     get_numpy_module,
 )
@@ -246,7 +247,8 @@ class SharedMemoryArray:
             SharedMemoryArrayMetadata: Metadata for the allocated shared memory block.
         """
         raw_bytes = arr.tobytes() if isinstance(arr, BytesExportArrayProtocol) else b""
-        num_elements = math.prod(arr.shape) if arr.shape else 1
+        arr_shape = concrete_shape(arr.shape)
+        num_elements = math.prod(arr_shape) if arr_shape else 1
         byte_len = max(1, len(raw_bytes), num_elements * _dtype_itemsize(arr.dtype))
         seg_name, shm = _allocate_shared_memory_segment(byte_len)
         if shm is not None and raw_bytes and shm.buf is not None:
@@ -254,7 +256,7 @@ class SharedMemoryArray:
         return SharedMemoryArrayMetadata(
             name=seg_name,
             dtype=arr.dtype,
-            shape=arr.shape,
+            shape=arr_shape,
         )
 
     @classmethod
