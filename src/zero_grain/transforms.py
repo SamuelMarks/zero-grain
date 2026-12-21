@@ -153,14 +153,23 @@ class FlatMapTransform(Transformation, Generic[T_in, T_out]):
 
     max_fan_out: int = 100
 
-    def __init__(self, *args: ElementTree, **kwargs: ElementTree) -> None:
+    def __init__(
+        self,
+        *args: ElementTree,
+        max_fan_out: int | None = None,
+        **kwargs: ElementTree,
+    ) -> None:
         """Initialize ``FlatMapTransform``.
 
         Args:
             *args (ElementTree): Positional arguments.
+            max_fan_out (int | None): Optional maximum output fan-out override (must be ``>= 1`` when set).
             **kwargs (ElementTree): Keyword arguments.
         """
         super().__init__(*args, **kwargs)
+        if max_fan_out is not None:
+            validated_fan_out = raise_grain_boundary(parse_positive_field("max_fan_out", max_fan_out))
+            self.max_fan_out = int(validated_fan_out)
 
     def flat_map(self, element: T_in) -> Iterable[T_out]:
         """Split ``element`` into an iterable of output elements.
@@ -218,6 +227,22 @@ TfRandomMap = TfRandomMapTransform
 FlatMap = FlatMapTransform
 
 
+def Transformations(
+    *args: Transformation,
+    **kwargs: Transformation,
+) -> tuple[Transformation, ...]:
+    """Construct an immutable sequence of ``Transformation`` instances.
+
+    Args:
+        *args (Transformation): Positional transformation instances.
+        **kwargs (Transformation): Named transformation instances appended in insertion order.
+
+    Returns:
+        tuple[Transformation, ...]: Ordered tuple of transformations.
+    """
+    return (*args, *kwargs.values())
+
+
 __all__ = [
     "Batch",
     "BatchTransform",
@@ -234,4 +259,5 @@ __all__ = [
     "TfRandomMap",
     "TfRandomMapTransform",
     "Transformation",
+    "Transformations",
 ]

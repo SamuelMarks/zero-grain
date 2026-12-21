@@ -314,7 +314,7 @@ class DataLoaderTest(absl_parameterized.TestCase):
         *,
         worker_count: int = 0,
         seed: int | None = None,
-    ) -> data_loader_lib.DataLoader[int]:
+    ) -> data_loader_lib.DataLoader[ElementTree]:
         """Create a ``DataLoader`` over ``RangeDataSource(0, 8, 1)``.
 
         Args:
@@ -542,7 +542,7 @@ class DataLoaderTest(absl_parameterized.TestCase):
                 read_options=self.read_options,
             )
 
-    def create_checkpointing_dataloader(self, num_workers: int) -> data_loader_lib.DataLoader[int]:
+    def create_checkpointing_dataloader(self, num_workers: int) -> data_loader_lib.DataLoader[ElementTree]:
         """Create a ``DataLoader`` instance for checkpointing tests.
 
         Args:

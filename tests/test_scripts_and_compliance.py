@@ -655,11 +655,11 @@ def test_testing_trees_equal_and_checkpoint_errors() -> None:
 
         _global_counter = 0
 
-        def __next__(self) -> ElementTree:
+        def __next__(self) -> int:
             """Return incrementing counter for 2 steps.
 
             Returns:
-                ElementTree: Counter value.
+                int: Counter value.
 
             Raises:
                 StopIteration: After 2 elements per instance.
@@ -782,6 +782,15 @@ def test_scripts_execution(tmp_path: Path) -> None:
     (fake_src / "mod.py").write_text(
         chr(10).join(
             [
+                "import typing",
+                "from enum import Enum",
+                "class QualProto(typing.Protocol):",
+                "    '''Protocol doc.'''",
+                "    x: int",
+                "class MyEnum(Enum):",
+                "    '''Enum doc.'''",
+                "    ALPHA = 1",
+                "    (BETA, GAMMA) = (2, 3)",
                 "class MyCls:",
                 "    '''Doc.'''",
                 "    x = 1",
@@ -811,7 +820,9 @@ def test_scripts_execution(tmp_path: Path) -> None:
                 '    "array": [',
                 '      "not_a_mapping",',
                 '      {"name": "NoApiPath"},',
-                '      {"name": "MyCls", "api_path": "grain.MyCls", "params": ["not_a_dict", {"name": "reg"}]},',
+                '      {"name": "MyCls", "api_path": "grain.MyCls", "params": ["not_a_dict", {"name": "_priv"}, {"name": "reg"}]},',
+                '      {"name": "QualProto", "api_path": "grain.QualProto", "params": [{"name": "args"}, {"name": "kwargs"}]},',
+                '      {"name": "MyEnum", "api_path": "grain.MyEnum", "params": [{"name": "values"}, {"name": "ALPHA"}]},',
                 '      {"name": "AliasCls", "api_path": "grain.AliasCls", "params": []},',
                 '      {"name": "top_fn", "api_path": "grain.top_fn", "params": [{"name": "missing_p"}]},',
                 '      {"name": "MissingTop", "api_path": "grain.MissingTop", "params": []},',
@@ -843,7 +854,7 @@ def test_scripts_execution(tmp_path: Path) -> None:
         src_root=fake_src,
         strict_all=True,
     )
-    assert t1 == 9 and c1 < t1 and len(v1) >= 5
+    assert t1 == 11 and c1 < t1 and len(v1) >= 5
     c2, t2, v2 = check_compliance.verify_snapshot_v005(
         snapshot_path=custom_snap_2,
         todo_plan_path=None,
@@ -1117,7 +1128,7 @@ def test_scripts_execution(tmp_path: Path) -> None:
 
     import zero_grain
 
-    assert zero_grain.__version__ == "0.2.16.dev20260112"
+    assert zero_grain.__version__ == "0.2.19"
     assert "__version__" in zero_grain.__all__
     assert Path("src/zero_grain/py.typed").is_file()
     pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
@@ -1146,9 +1157,12 @@ def test_scripts_execution(tmp_path: Path) -> None:
     assert "git+https://github.com/SamuelMarks/zero-" not in reqs_runtime_text
     assert "zero-flax" not in reqs_runtime_text
     for expected_whl in (
+        "https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl",
+        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl",
+        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl",
         "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl",
         "https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl",
-        "https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl",
+        "https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.13/zero_orbax-0.12.13-py3-none-any.whl",
     ):
         assert expected_whl in reqs_runtime_text
     reqs_test_text = Path("requirements-test.txt").read_text(encoding="utf-8")
@@ -1348,6 +1362,16 @@ def test_upgraded_scripts_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert len(src_doc_errs) == 6
 
     # 4. calc_compliance: non-mapping and non-mapping categories fallback branches
+    from unittest import mock
+
+    from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
+
+    with mock.patch(
+        "scripts.calc_compliance.resolve_snapshot_path",
+        side_effect=lambda _name: Err("missing_packaged_snapshot"),
+    ):
+        assert calc_compliance._default_snapshot_path() == Path(calc_compliance.RELEASE_SNAPSHOT_FILENAME)
+
     non_obj_snap = tmp_path / "non_obj.json"
     non_obj_snap.write_text("[1, 2, 3]", encoding="utf-8")
     assert calc_compliance.calculate_compliance(non_obj_snap) == (0, 0, [])
@@ -1356,10 +1380,10 @@ def test_upgraded_scripts_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert calc_compliance.calculate_compliance(bad_cats_snap) == (0, 0, [])
     mixed_cats_snap = tmp_path / "mixed_cats.json"
     mixed_cats_snap.write_text(
-        '{"schema_version": "2.0.0", "target": "", "categories": {"s": "not_seq", "a": ["str_item", {"name": ""}, {"name": "DataLoader"}]}}',
+        '{"schema_version": "2.0.0", "target": "", "categories": {"s": "not_seq", "a": ["str_item", {"name": ""}, {"name": "DataLoader"}, {"api_path": "grain.IterDataset"}]}}',
         encoding="utf-8",
     )
-    assert calc_compliance.calculate_compliance(mixed_cats_snap) == (1, 1, [])
+    assert calc_compliance.calculate_compliance(mixed_cats_snap) == (2, 2, [])
     bad_hyd_snap = tmp_path / "bad_hyd.json"
     bad_hyd_snap.write_text(
         '{"schema_version": "2.0.0", "target": "grain", "version": "0.2.16", "categories": {"bad cat!": []}}',
@@ -1373,39 +1397,65 @@ def test_upgraded_scripts_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
     assert calc_compliance.calculate_compliance(bad_target_snap) == (0, 0, [])
 
-    # 5. check_compliance: v0.0.9 ProvenSnapshot and monoid audit branches
+    # 5. check_compliance: v0.0.11 ProvenSnapshot and monoid audit branches
     proven_res = check_compliance.build_proven_grain_v009_snapshot()
     assert isinstance(proven_res, Ok)
     empty_audit = check_compliance.audit_sources_with_v009_monoids(tmp_path / "no_dir", proven_res.value)
     assert isinstance(empty_audit, Ok)
+    sub_only_dir = tmp_path / "sub_only_audit_src"
+    sub_only_dir.mkdir()
+    (sub_only_dir / "sub.py").write_text('"""Submodule."""\nX: int = 1\n', encoding="utf-8")
+    sub_audit = check_compliance.audit_sources_with_v009_monoids(sub_only_dir, proven_res.value)
+    assert isinstance(sub_audit, Ok)
     bad_src_dir = tmp_path / "bad_audit_src"
     bad_src_dir.mkdir()
     (bad_src_dir / "__init__.py").write_text("def broken(:\n", encoding="utf-8")
     err_audit = check_compliance.audit_sources_with_v009_monoids(bad_src_dir, proven_res.value)
     assert isinstance(err_audit, Err)
 
+    resolved_grain_snap = resolve_snapshot_path("grain_v0.2.19.json")
+    assert isinstance(resolved_grain_snap, Ok)
     valid_v2_file = tmp_path / "valid_v2.json"
     valid_v2_file.write_text(
-        Path("snapshots/pygrain_v0.2.16.dev20260112.json").read_text(encoding="utf-8"), encoding="utf-8"
+        Path(resolved_grain_snap.value).read_text(encoding="utf-8"),
+        encoding="utf-8",
     )
     c_v2, t_v2, errs_v2 = check_compliance.verify_snapshot_v009(snapshot_path=valid_v2_file, strict_all=True)
     assert c_v2 == t_v2 and t_v2 > 0 and errs_v2 == []
     assert check_compliance.main(["--strict-v009"]) == 0
 
-    from unittest import mock
-
-    env_live = SnapshotEnvelope(schema_version="2.0.0", target="grain", version="0.2.16", categories={"array": []})
+    env_live = SnapshotEnvelope(schema_version="2.0.0", target="grain", version="0.2.19", categories={"array": []})
     proven_live = prove_envelope_valid(env_live)
     assert isinstance(proven_live, Valid)
-    with mock.patch("scripts.check_compliance.extract_snapshot", side_effect=lambda _fw: Ok(proven_live.value)):
-        assert isinstance(check_compliance.build_proven_grain_v009_snapshot(), Ok)
 
-    bad_live_env = SnapshotEnvelope(schema_version="2.0.0", target="bad target!", version="0.2.16", categories={})
-    bad_live_proven = proven_live.value.model_copy(update={"envelope": bad_live_env})
-    with mock.patch("scripts.check_compliance.extract_snapshot", side_effect=lambda _fw: Ok(bad_live_proven)):
+    with (
+        mock.patch("scripts.check_compliance.resolve_snapshot_path", side_effect=lambda _n: Ok(str(non_obj_snap))),
+        mock.patch("scripts.check_compliance.extract_snapshot", side_effect=lambda _fw: Ok(proven_live.value)),
+    ):
         assert isinstance(check_compliance.build_proven_grain_v009_snapshot(), Ok)
 
     with (
+        mock.patch("scripts.check_compliance.resolve_snapshot_path", side_effect=lambda _n: Ok(str(bad_target_snap))),
+        mock.patch("scripts.check_compliance.extract_snapshot", side_effect=lambda _fw: Ok(proven_live.value)),
+    ):
+        assert isinstance(check_compliance.build_proven_grain_v009_snapshot(), Ok)
+
+    bad_live_env = SnapshotEnvelope(schema_version="2.0.0", target="bad target!", version="0.2.19", categories={})
+    bad_live_proven = proven_live.value.model_copy(update={"envelope": bad_live_env})
+    with (
+        mock.patch(
+            "scripts.check_compliance.resolve_snapshot_path",
+            side_effect=lambda _n: Err("missing"),
+        ),
+        mock.patch("scripts.check_compliance.extract_snapshot", side_effect=lambda _fw: Ok(bad_live_proven)),
+    ):
+        assert isinstance(check_compliance.build_proven_grain_v009_snapshot(), Ok)
+
+    with (
+        mock.patch(
+            "scripts.check_compliance.resolve_snapshot_path",
+            side_effect=lambda _n: Err("missing"),
+        ),
         mock.patch(
             "scripts.check_compliance.extract_snapshot",
             side_effect=lambda _fw: Err(SnapshotNotFoundFault(target="grain")),
@@ -1422,6 +1472,10 @@ def test_upgraded_scripts_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     with (
         mock.patch(
+            "scripts.check_compliance.resolve_snapshot_path",
+            side_effect=lambda _n: Err("missing"),
+        ),
+        mock.patch(
             "scripts.check_compliance.extract_snapshot",
             side_effect=lambda _fw: Err(SnapshotNotFoundFault(target="grain")),
         ),
@@ -1433,6 +1487,10 @@ def test_upgraded_scripts_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert isinstance(check_compliance.build_proven_grain_v009_snapshot(), Err)
 
     with (
+        mock.patch(
+            "scripts.check_compliance.resolve_snapshot_path",
+            side_effect=lambda _n: Err("missing"),
+        ),
         mock.patch(
             "scripts.check_compliance.extract_snapshot",
             side_effect=lambda _fw: Err(SnapshotNotFoundFault(target="grain")),
@@ -1458,7 +1516,7 @@ def test_upgraded_scripts_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     ):
         assert check_compliance.verify_snapshot_v009(strict_all=True) == (0, 0, [])
 
-    assert check_compliance.verify_snapshot_v009(snapshot_path=mixed_cats_snap, strict_all=True)[1] == 0
+    assert check_compliance.verify_snapshot_v009(snapshot_path=mixed_cats_snap, strict_all=True) == (1, 1, [])
     assert check_compliance.verify_snapshot_v009(snapshot_path=bad_hyd_snap, strict_all=True)[1] == 0
     assert check_compliance.verify_snapshot_v009(snapshot_path=bad_target_snap, strict_all=True)[1] == 0
 

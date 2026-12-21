@@ -18,7 +18,7 @@ from pathlib import Path
 import sys
 if sys.version_info < (3, 10):
     raise SystemExit(1)
-import absl, cdd, griffe, interrogate, ml_ecosystem_snapshots, ml_switcheroo_compiler, ml_switcheroo_ir, mypy, numpy, parameterized, pydantic, pytest, pytest_cov
+import absl, cdd, griffe, interrogate, ml_ecosystem_snapshots, ml_switcheroo_compiler, ml_switcheroo_ir, ml_switcheroo_types, mypy, numpy, parameterized, pydantic, pytest, pytest_cov
 import zero_chex, zero_grain, zero_jax, zero_optax, zero_orbax
 prefix = Path(sys.prefix).resolve()
 for mod in (zero_chex, zero_jax, zero_optax, zero_orbax):

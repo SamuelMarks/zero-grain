@@ -6,9 +6,10 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 
 import zero_chex
+from ml_switcheroo_compiler import ops as compiler_ops
 from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_compiler.tree_util import (
-    BOOL_ALL_MONOID,
     TREE_DEF_EQ,
     TREE_DEF_HASH,
     TREE_DEF_PRETTY,
@@ -19,7 +20,8 @@ from ml_switcheroo_compiler.tree_util import (
     tree_traverse_validation,
 )
 from ml_switcheroo_compiler.tree_util import PyTree as CompilerPyTree
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
+    BOOL_ALL_MONOID,
     Err,
     NonEmpty,
     Ok,
@@ -51,7 +53,6 @@ from zero_grain._types import (
     ScalarElement,
     SharedMemoryMetadataProtocol,
     ZeroArrayProtocol,
-    _infer_nested_list_and_shape,
     _make_zero_nested_list,
     concrete_shape,
     dtype_name,
@@ -249,13 +250,20 @@ def convert_leaf_batch_result(
         return Ok(stacked_jax)
     if isinstance(first, CompilerTensor):
         tensors = [item for item in batch if isinstance(item, CompilerTensor)]
-        dt_str = dtype_name(first.dtype)
-        target_dt = CompilerDType(dt_str)
-        sub_shapes = tuple(d if isinstance(d, int) else int(str(d)) for d in first.shape)
-        stacked_shape = (len(tensors), *sub_shapes)
-        jax_wrappers: list[ElementTree] = [JaxArray(t) for t in tensors]
-        nested_payload, _, _ = _infer_nested_list_and_shape(jax_wrappers)
-        return Ok(CompilerTensor(nested_payload, CompilerTensorConfig(stacked_shape, target_dt, CompilerDevice("cpu"))))
+        first_c_shape = concrete_shape(first.shape)
+        c_rank = len(first_c_shape)
+        if c_rank > 0:
+            for ct in tensors:
+                ct_shape = concrete_shape(ct.shape)
+                if len(ct_shape) != c_rank or ct_shape != first_c_shape:
+                    return Err(
+                        InhomogeneousBatchShapeFault(
+                            expected_shape=first_c_shape,
+                            actual_shape=ct_shape,
+                        )
+                    )
+        stacked_ct = ensure_tensor(compiler_ops.stack(tensors, axis=0))
+        return Ok(stacked_ct)
     if isinstance(first, ZeroArrayProtocol):
         flat_data: list[int | float | complex | bool] = [
             val for item in batch if isinstance(item, ZeroArrayProtocol) for val in item.to_list()
@@ -640,7 +648,7 @@ def _pad_batch_elements(
 
 
 def batch_and_pad(
-    elements: Sequence[ElementTree],
+    values: Sequence[ElementTree],
     batch_size: int,
     pad_value: ScalarElement = 0,
     *,
@@ -649,7 +657,7 @@ def batch_and_pad(
     """Batch a sequence of elements and pad to ``batch_size`` if fewer elements are given.
 
     Args:
-        elements (Sequence[ElementTree]): Input sequence of elements to batch.
+        values (Sequence[ElementTree]): Input sequence of elements to batch.
         batch_size (int): Target batch size after padding.
         pad_value (ScalarElement): Scalar value used to pad incomplete batches.
         as_jax_array (bool): Whether to emit ``zero_jax.numpy.ndarray`` leaf arrays.
@@ -657,7 +665,7 @@ def batch_and_pad(
     Returns:
         ElementTree: Batched and padded PyTree.
     """
-    return _pad_batch_elements(elements, batch_size=batch_size, pad_value=pad_value, as_jax_array=as_jax_array)
+    return _pad_batch_elements(values, batch_size=batch_size, pad_value=pad_value, as_jax_array=as_jax_array)
 
 
 def _leaf_type_spec(leaf: ElementTree) -> str:

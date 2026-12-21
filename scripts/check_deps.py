@@ -37,6 +37,7 @@ ALLOWED_ECOSYSTEM_PACKAGES: frozenset[str] = frozenset(
         "ml_ecosystem_snapshots",
         "ml_switcheroo_compiler",
         "ml_switcheroo_ir",
+        "ml_switcheroo_types",
         "pydantic",
         "zero_chex",
         "zero_grain",

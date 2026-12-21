@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
+import enum
 import logging
 import sys
 
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
     Err,
     NonEmpty,
     NonNegativeInt,
@@ -113,20 +114,38 @@ def validate_multiprocessing_options_pure(
     )
 
 
+class ExecutionTrackingMode(enum.Enum):
+    """Modes for tracking dataset pipeline execution statistics.
+
+    Attributes:
+        DISABLED (int): Execution statistics tracking disabled.
+        STAGE_TIMING (int): Per-stage execution timing statistics enabled.
+    """
+
+    DISABLED = 1
+    STAGE_TIMING = 2
+
+
 def validate_dataset_options_pure(
     filter_warn_threshold_ratio: float | None,
     filter_raise_threshold_ratio: float | None,
+    min_shm_size: int = 0,
 ) -> Validation[NonEmpty[GrainDomainError], None]:
-    """Applicatively validate ``DatasetOptions`` filter threshold ratios in ``[0.0, 1.0]``.
+    """Applicatively validate ``DatasetOptions`` filter threshold ratios and shared memory threshold.
 
     Args:
         filter_warn_threshold_ratio (float | None): Optional filter warning threshold ratio.
         filter_raise_threshold_ratio (float | None): Optional filter error threshold ratio.
+        min_shm_size (int): Minimum byte size for shared memory array transfers (``>= 0``).
 
     Returns:
         Validation[NonEmpty[GrainDomainError], None]: ``Valid(None)`` or accumulated ``Invalid``.
     """
-    checks: list[Validation[NonEmpty[GrainDomainError], None]] = []
+    checks: list[Validation[NonEmpty[GrainDomainError], None]] = [
+        _result_to_unit_validation(
+            parse_non_negative_field("min_shm_size", min_shm_size, reason="min_shm_size must be non-negative")
+        )
+    ]
     if filter_warn_threshold_ratio is not None:
         checks.append(
             _result_to_unit_validation(
@@ -229,15 +248,23 @@ class DatasetOptions:
     Attributes:
         filter_warn_threshold_ratio (float | None): Ratio of filtered elements triggering a warning in ``[0.0, 1.0]``.
         filter_raise_threshold_ratio (float | None): Ratio of filtered elements triggering an error in ``[0.0, 1.0]``.
+        execution_tracking_mode (ExecutionTrackingMode): Execution statistics tracking mode.
+        min_shm_size (int): Minimum payload byte size before using shared memory transport.
     """
 
     filter_warn_threshold_ratio: float | None = 0.9
     filter_raise_threshold_ratio: float | None = 1.0
+    execution_tracking_mode: ExecutionTrackingMode = ExecutionTrackingMode.DISABLED
+    min_shm_size: int = 0
 
     def __post_init__(self) -> None:
-        """Validate filter warning and error threshold ratios."""
+        """Validate filter warning/error threshold ratios and ``min_shm_size``."""
         raise_grain_validation_boundary(
-            validate_dataset_options_pure(self.filter_warn_threshold_ratio, self.filter_raise_threshold_ratio)
+            validate_dataset_options_pure(
+                self.filter_warn_threshold_ratio,
+                self.filter_raise_threshold_ratio,
+                self.min_shm_size,
+            )
         )
 
     def check_filter_ratio(self, total_seen: int, total_filtered: int) -> None:
@@ -298,6 +325,7 @@ class LoadOptions:
 __all__ = [
     "DataLoaderOptions",
     "DatasetOptions",
+    "ExecutionTrackingMode",
     "LoadOptions",
     "MultiprocessingOptions",
     "ReadOptions",

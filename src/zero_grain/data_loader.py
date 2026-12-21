@@ -4,25 +4,28 @@ from __future__ import annotations
 
 import pickle
 from collections.abc import Callable, Iterator, Sequence
-from typing import Generic, TypeAlias, Union
+from typing import Generic, Literal, TypeAlias, Union, overload
 
-from ml_switcheroo_ir import Err
+import zero_jax
+from ml_switcheroo_ir import Err, Ok, Result
 
 from zero_grain._errors import (
     CheckpointStateMismatchFault,
+    DataSourceConfigurationFault,
+    GrainDomainError,
     WorkerSerializationFault,
     WorkerTerminationFault,
 )
 from zero_grain._exceptions import raise_grain_boundary, raise_grain_validation_boundary
 from zero_grain._identifiers import WorkerId, as_non_negative_int, parse_non_negative_field
-from zero_grain._types import CheckpointStateDict, ElementTree, T_co, T_in, T_out
+from zero_grain._types import CheckpointStateDict, ElementTree, JaxArray, T_co, T_in, T_out
 from zero_grain.checkpoint import (
     CHECKPOINT_STATE_PRETTY,
     CheckpointState,
     checkpoint_state_to_dict,
     validate_checkpoint_state_pure,
 )
-from zero_grain.data_sources import InMemoryDataSource, RandomAccessDataSource
+from zero_grain.data_sources import InMemoryArrayDataSource, InMemoryDataSource, RandomAccessDataSource
 from zero_grain.operations import (
     BatchOperation,
     FilterOperation,
@@ -338,6 +341,46 @@ class _WorkerStream:
         return rec.data
 
 
+@overload
+def _project_loader_output(val: ElementTree, loader: DataLoader[T_co]) -> T_co:
+    """Project a pipeline output element onto ``loader``'s static output type ``T_co``.
+
+    Args:
+        val (ElementTree): Pipeline output element.
+        loader (DataLoader[T_co]): Parent typed ``DataLoader`` witness.
+
+    Returns:
+        T_co: Projected output element.
+    """
+
+
+@overload
+def _project_loader_output(val: ElementTree, loader: None) -> ElementTree:
+    """Identity overload when ``loader`` witness is ``None``.
+
+    Args:
+        val (ElementTree): Pipeline output element.
+        loader (None): Empty witness sentinel.
+
+    Returns:
+        ElementTree: Unmodified output element.
+    """
+
+
+def _project_loader_output(val: ElementTree, loader: DataLoader[ElementTree] | None) -> ElementTree:
+    """Return ``val`` using ``loader`` as its static ``DataLoader[T_co]`` witness.
+
+    Args:
+        val (ElementTree): Pipeline output element.
+        loader (DataLoader[ElementTree] | None): Parent ``DataLoader`` instance or ``None``.
+
+    Returns:
+        ElementTree: Pipeline output element.
+    """
+    _ = loader
+    return val
+
+
 class DataLoaderIterator(Generic[T_co]):
     """Stateful, checkpointable iterator over a ``DataLoader``.
 
@@ -441,11 +484,11 @@ class DataLoaderIterator(Generic[T_co]):
         """
         return self
 
-    def __next__(self) -> ElementTree:
+    def __next__(self) -> T_co:
         """Return the next transformed element from the pipeline stream.
 
         Returns:
-            ElementTree: Next dataset element.
+            T_co: Next dataset element.
 
         Raises:
             StopIteration: When all worker streams are exhausted.
@@ -464,7 +507,7 @@ class DataLoaderIterator(Generic[T_co]):
             if self.worker_count > 0:
                 self._last_worker_index = w_idx
             self._step_offset += 1
-            return val
+            return _project_loader_output(val, self.data_loader)
         raise StopIteration
 
     def start_prefetch(self) -> None:
@@ -598,6 +641,7 @@ PyGrainDatasetIterator = DataLoaderIterator
 _EagerDataLoaderIterator = DataLoaderIterator
 
 
+@overload
 def load(
     data_source: RandomAccessDataSource[T_co] | Sequence[T_co] | None = None,
     *,
@@ -612,8 +656,9 @@ def load(
     read_options: ReadOptions | None = None,
     options: LoadOptions | None = None,
     source: RandomAccessDataSource[T_co] | Sequence[T_co] | None = None,
+    as_jax_array: Literal[False] = False,
 ) -> DataLoader[T_co]:
-    """Construct a ``DataLoader`` for ``data_source``.
+    """Construct a source-typed ``DataLoader[T_co]`` when ``as_jax_array`` is ``False``.
 
     Args:
         data_source (RandomAccessDataSource[T_co] | Sequence[T_co] | None):
@@ -630,9 +675,91 @@ def load(
         options (LoadOptions | None): Optional legacy ``LoadOptions`` container.
         source (RandomAccessDataSource[T_co] | Sequence[T_co] | None):
             Optional legacy keyword alias for ``data_source``.
+        as_jax_array (Literal[False]): Disable JAX array batch coercion.
 
     Returns:
         DataLoader[T_co]: Configured ``DataLoader`` instance.
+    """
+
+
+@overload
+def load(
+    data_source: RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None = None,
+    *,
+    num_epochs: int | None = None,
+    shuffle: bool = False,
+    seed: int | None = None,
+    shard_options: ShardOptions | None = None,
+    transformations: Sequence[TransformationSpec[ElementTree, ElementTree]] = (),
+    batch_size: int | None = None,
+    drop_remainder: bool = False,
+    worker_count: int | None = 0,
+    read_options: ReadOptions | None = None,
+    options: LoadOptions | None = None,
+    source: RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None = None,
+    as_jax_array: bool = False,
+) -> DataLoader[ElementTree]:
+    """Construct a ``DataLoader[ElementTree]`` when ``as_jax_array`` is ``True`` or dynamic ``bool``.
+
+    Args:
+        data_source (RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None):
+            Input random-access data source or sequence.
+        num_epochs (int | None): Number of epochs to iterate.
+        shuffle (bool): Whether to shuffle records within each epoch.
+        seed (int | None): Seed used when ``shuffle=True``.
+        shard_options (ShardOptions | None): Sharding configuration (defaults to ``NoSharding()``).
+        transformations (Sequence[TransformationSpec[ElementTree, ElementTree]]): Sequence of transforms to apply.
+        batch_size (int | None): Optional batch size to append a ``BatchOperation``.
+        drop_remainder (bool): Whether to drop trailing incomplete batches.
+        worker_count (int | None): Number of worker processes.
+        read_options (ReadOptions | None): Reader threading and buffer options.
+        options (LoadOptions | None): Optional legacy ``LoadOptions`` container.
+        source (RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None):
+            Optional legacy keyword alias for ``data_source``.
+        as_jax_array (bool): Whether ``BatchOperation`` stacks leaves directly into ``zero_jax.numpy.ndarray``.
+
+    Returns:
+        DataLoader[ElementTree]: Configured ``DataLoader`` instance.
+    """
+
+
+def load(
+    data_source: RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None = None,
+    *,
+    num_epochs: int | None = None,
+    shuffle: bool = False,
+    seed: int | None = None,
+    shard_options: ShardOptions | None = None,
+    transformations: Sequence[TransformationSpec[ElementTree, ElementTree]] = (),
+    batch_size: int | None = None,
+    drop_remainder: bool = False,
+    worker_count: int | None = 0,
+    read_options: ReadOptions | None = None,
+    options: LoadOptions | None = None,
+    source: RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None = None,
+    as_jax_array: bool = False,
+) -> DataLoader[ElementTree]:
+    """Construct a ``DataLoader`` for ``data_source``.
+
+    Args:
+        data_source (RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None):
+            Input random-access data source or sequence.
+        num_epochs (int | None): Number of epochs to iterate.
+        shuffle (bool): Whether to shuffle records within each epoch.
+        seed (int | None): Seed used when ``shuffle=True``.
+        shard_options (ShardOptions | None): Sharding configuration (defaults to ``NoSharding()``).
+        transformations (Sequence[TransformationSpec[ElementTree, ElementTree]]): Sequence of transforms to apply.
+        batch_size (int | None): Optional batch size to append a ``BatchOperation``.
+        drop_remainder (bool): Whether to drop trailing incomplete batches.
+        worker_count (int | None): Number of worker processes.
+        read_options (ReadOptions | None): Reader threading and buffer options.
+        options (LoadOptions | None): Optional legacy ``LoadOptions`` container.
+        source (RandomAccessDataSource[ElementTree] | Sequence[ElementTree] | None):
+            Optional legacy keyword alias for ``data_source``.
+        as_jax_array (bool): Whether ``BatchOperation`` stacks leaves directly into ``zero_jax.numpy.ndarray``.
+
+    Returns:
+        DataLoader[ElementTree]: Configured ``DataLoader`` instance.
     """
     resolved_sharding = shard_options if shard_options is not None else NoSharding()
     if options is not None:
@@ -645,7 +772,7 @@ def load(
         read_options = options.read_options if read_options is None else read_options
 
     chosen_source = data_source if data_source is not None else source
-    effective_source: RandomAccessDataSource[T_co] | Sequence[T_co] = (
+    effective_source: RandomAccessDataSource[ElementTree] | Sequence[ElementTree] = (
         chosen_source if chosen_source is not None else InMemoryDataSource([])
     )
     source_len = len(effective_source)
@@ -662,7 +789,13 @@ def load(
     )
     ops_list: list[TransformationSpec[ElementTree, ElementTree]] = list(transformations)
     if batch_size is not None:
-        ops_list.append(BatchOperation(batch_size=batch_size, drop_remainder=drop_remainder))
+        ops_list.append(
+            BatchOperation(
+                batch_size=batch_size,
+                drop_remainder=drop_remainder,
+                as_jax_array=as_jax_array,
+            )
+        )
     return DataLoader(
         data_source=effective_source,
         sampler=sampler,
@@ -673,12 +806,163 @@ def load(
     )
 
 
+def _validate_synthetic_batch_args_pure(
+    num_records: int,
+    batch_size: int,
+    num_classes: int | None,
+) -> Result[GrainDomainError, None]:
+    """Validate ``synthetic_batch_loader`` parameters purely into ``Result[GrainDomainError, None]``.
+
+    Args:
+        num_records (int): Requested total synthetic record count (must be ``>= 0``).
+        batch_size (int): Requested batch size (must be ``>= 1``).
+        num_classes (int | None): Optional discrete class count (must be ``>= 1`` when provided).
+
+    Returns:
+        Result[GrainDomainError, None]: ``Ok(None)`` or ``Err(DataSourceConfigurationFault)``.
+    """
+    if isinstance(num_records, bool) or num_records < 0:
+        return Err(
+            DataSourceConfigurationFault(
+                source_name="SyntheticBatchDataSource",
+                detail=f"num_records must be a non-negative integer, got {num_records!r}.",
+            )
+        )
+    if isinstance(batch_size, bool) or batch_size <= 0:
+        return Err(
+            DataSourceConfigurationFault(
+                source_name="synthetic_batch_loader",
+                detail=f"batch_size must be a positive integer, got {batch_size!r}.",
+            )
+        )
+    if num_classes is not None and (isinstance(num_classes, bool) or num_classes <= 0):
+        return Err(
+            DataSourceConfigurationFault(
+                source_name="SyntheticBatchDataSource",
+                detail=f"num_classes must be a positive integer when specified, got {num_classes!r}.",
+            )
+        )
+    return Ok(None)
+
+
+class SyntheticBatchDataSource(InMemoryArrayDataSource[dict[str, JaxArray]]):
+    """Deterministic PRNG-seeded ``InMemoryArrayDataSource`` holding ``{'inputs': ..., 'targets': ...}`` columns."""
+
+    def __init__(
+        self,
+        num_records: int,
+        input_shape: tuple[int, ...],
+        *,
+        num_classes: int | None = None,
+        target_shape: tuple[int, ...] | None = None,
+        seed: int = 0,
+    ) -> None:
+        """Initialize ``SyntheticBatchDataSource`` from ``zero_jax.random.PRNGKey(seed)``.
+
+        Args:
+            num_records (int): Total number of synthetic records ``N >= 0``.
+            input_shape (tuple[int, ...]): Per-record input feature tensor shape ``(...)``.
+            num_classes (int | None): Optional discrete label count for ``int32`` classification targets.
+            target_shape (tuple[int, ...] | None): Optional per-record target tensor shape.
+            seed (int): Deterministic integer PRNG seed.
+        """
+        raise_grain_boundary(_validate_synthetic_batch_args_pure(num_records, 1, num_classes))
+        full_in_shape = (num_records, *input_shape)
+        if num_records == 0:
+            inputs = zero_jax.numpy.zeros(full_in_shape, dtype="float32")
+            if num_classes is not None:
+                tgt_tail = target_shape if target_shape is not None else ()
+                targets = zero_jax.numpy.zeros((0, *tgt_tail), dtype="int32")
+            else:
+                tgt_tail = target_shape if target_shape is not None else input_shape
+                targets = zero_jax.numpy.zeros((0, *tgt_tail), dtype="float32")
+        else:
+            root_key = zero_jax.random.PRNGKey(seed)
+            keys = zero_jax.random.split(root_key, 2)
+            k_in = keys[0]
+            k_tgt = keys[1]
+            inputs = zero_jax.random.normal(k_in, full_in_shape, dtype="float32")
+            if num_classes is not None:
+                tgt_tail = target_shape if target_shape is not None else ()
+                targets = zero_jax.random.randint(k_tgt, (num_records, *tgt_tail), 0, num_classes, dtype="int32")
+            else:
+                tgt_tail = target_shape if target_shape is not None else input_shape
+                targets = zero_jax.random.normal(k_tgt, (num_records, *tgt_tail), dtype="float32")
+        super().__init__({"inputs": inputs, "targets": targets})
+
+
+class SyntheticBatchLoader(DataLoader[dict[str, JaxArray]]):
+    """Deterministic PRNG-seeded ``DataLoader`` yielding ``{'inputs': ndarray, 'targets': ndarray}`` batches."""
+
+
+def synthetic_batch_loader(
+    num_records: int,
+    batch_size: int,
+    input_shape: tuple[int, ...],
+    *,
+    num_classes: int | None = None,
+    target_shape: tuple[int, ...] | None = None,
+    seed: int = 0,
+    shuffle: bool = False,
+    drop_remainder: bool = True,
+) -> SyntheticBatchLoader:
+    """Construct a deterministic PRNG-backed ``SyntheticBatchLoader`` yielding ``{'inputs', 'targets'}`` batches.
+
+    Args:
+        num_records (int): Total synthetic dataset record count ``N >= 0``.
+        batch_size (int): Positive mini-batch size ``B >= 1``.
+        input_shape (tuple[int, ...]): Per-example input feature shape ``(...)``.
+        num_classes (int | None): Optional discrete class count for ``int32`` classification targets.
+        target_shape (tuple[int, ...] | None): Optional per-example target shape.
+        seed (int): Deterministic PRNG seed for data generation and optional shuffling.
+        shuffle (bool): Whether to deterministically shuffle record indices per epoch.
+        drop_remainder (bool): Whether to drop trailing incomplete batches smaller than ``batch_size``.
+
+    Returns:
+        SyntheticBatchLoader: Configured ``SyntheticBatchLoader`` yielding ``dict[str, zero_jax.numpy.ndarray]``.
+    """
+    raise_grain_boundary(_validate_synthetic_batch_args_pure(num_records, batch_size, num_classes))
+    source = SyntheticBatchDataSource(
+        num_records=num_records,
+        input_shape=input_shape,
+        num_classes=num_classes,
+        target_shape=target_shape,
+        seed=seed,
+    )
+    sampler: Sampler = (
+        IndexSampler(
+            num_records=num_records,
+            shard_options=NoSharding(),
+            shuffle=shuffle,
+            num_epochs=1,
+            seed=seed,
+        )
+        if num_records > 0
+        else Sampler()
+    )
+    batch_op: Operation[ElementTree, ElementTree] = BatchOperation(
+        batch_size=batch_size,
+        drop_remainder=drop_remainder,
+        as_jax_array=True,
+    )
+    return SyntheticBatchLoader(
+        data_source=source,
+        sampler=sampler,
+        operations=(batch_op,),
+        worker_count=0,
+        shard_options=NoSharding(),
+    )
+
+
 __all__ = [
     "DataLoader",
     "DataLoaderIterator",
     "PyGrainDatasetIterator",
+    "SyntheticBatchDataSource",
+    "SyntheticBatchLoader",
     "TransformationSpec",
     "_EagerDataLoaderIterator",
     "load",
     "normalize_operation",
+    "synthetic_batch_loader",
 ]

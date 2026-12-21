@@ -2,38 +2,57 @@
 
 from __future__ import annotations
 
-import math
 from typing import NewType
 
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
+    FLOAT_EQ,
+    FLOAT_HASH,
+    FLOAT_ORD,
+    NON_BOOL_INT_EQ,
+    NON_BOOL_INT_HASH,
+    NON_BOOL_INT_ORD,
+    NON_NEGATIVE_FLOAT_EQ,
+    NON_NEGATIVE_FLOAT_HASH,
+    NON_NEGATIVE_FLOAT_ORD,
+    NON_NEGATIVE_INT_EQ,
+    NON_NEGATIVE_INT_HASH,
+    NON_NEGATIVE_INT_ORD,
+    POSITIVE_INT_EQ,
+    POSITIVE_INT_HASH,
+    POSITIVE_INT_ORD,
+    SEED_U32_EQ,
+    SEED_U32_HASH,
+    SEED_U32_ORD,
+    STR_HASH,
+    STR_ORD,
+    UNIT_INTERVAL_FLOAT_EQ,
+    UNIT_INTERVAL_FLOAT_HASH,
+    UNIT_INTERVAL_FLOAT_ORD,
     Eq,
     Err,
     HashableWitness,
     NonBoolInt,
+    NonNegativeFloat,
     NonNegativeInt,
     Ok,
     Ord,
     Ordering,
     PositiveInt,
     Result,
-    is_non_bool_int,
-)
-from ml_switcheroo_ir.identifiers import (
-    NON_BOOL_INT_HASH,
-    NON_BOOL_INT_ORD,
-    parse_non_negative_int,
-    parse_positive_int,
-)
-from ml_switcheroo_ir.typeclasses.algebra import (
-    STR_HASH,
-    STR_ORD,
+    SeedU32,
+    UnitIntervalFloat,
     contramap_hash,
     contramap_ord,
+    is_non_bool_int,
+    parse_non_negative_float,
+    parse_non_negative_int,
+    parse_positive_int,
+    parse_unit_interval_float,
 )
+from ml_switcheroo_types import parse_seed_u32 as parse_tier0_seed_u32
 
 from zero_grain._errors import GrainDomainError, RefinedScalarFault
 
-SeedU32 = NewType("SeedU32", NonNegativeInt)
 FeistelRounds = NewType("FeistelRounds", PositiveInt)
 NonZeroStep = NewType("NonZeroStep", NonBoolInt)
 UnitIntervalRatio = NewType("UnitIntervalRatio", float)
@@ -43,31 +62,8 @@ RecordKey = NewType("RecordKey", NonNegativeInt)
 EpochCount = NewType("EpochCount", PositiveInt)
 ShmSegmentName = NewType("ShmSegmentName", str)
 
-_MAX_U32_EXCLUSIVE = 2**32
 _MIN_FEISTEL_ROUNDS = 4
 _MAX_FEISTEL_ROUNDS = 1024
-
-
-def _compare_float(lhs: float, rhs: float) -> Ordering:
-    """Compare two finite floating-point numbers deterministically.
-
-    Args:
-        lhs (float): Left floating-point operand.
-        rhs (float): Right floating-point operand.
-
-    Returns:
-        Ordering: ``Ordering.LT``, ``Ordering.EQ``, or ``Ordering.GT``.
-    """
-    if lhs < rhs:
-        return Ordering.LT
-    if lhs > rhs:
-        return Ordering.GT
-    return Ordering.EQ
-
-
-_FLOAT_EQ: Eq[float] = Eq(eq=lambda a, b: a == b)
-_FLOAT_ORD: Ord[float] = Ord(eq_witness=_FLOAT_EQ, compare=_compare_float)
-_FLOAT_HASH: HashableWitness[float] = HashableWitness(eq_witness=_FLOAT_EQ, hash_value=hash)
 
 
 def as_non_negative_int(value: int) -> NonNegativeInt:
@@ -83,10 +79,6 @@ def as_non_negative_int(value: int) -> NonNegativeInt:
     return NonNegativeInt(NonBoolInt(clamped))
 
 
-SEED_U32_ORD: Ord[SeedU32] = contramap_ord(NON_BOOL_INT_ORD, lambda s: NonBoolInt(int(s)))
-SEED_U32_EQ: Eq[SeedU32] = SEED_U32_ORD.eq_witness
-SEED_U32_HASH: HashableWitness[SeedU32] = contramap_hash(NON_BOOL_INT_HASH, lambda s: NonBoolInt(int(s)))
-
 FEISTEL_ROUNDS_ORD: Ord[FeistelRounds] = contramap_ord(NON_BOOL_INT_ORD, lambda r: NonBoolInt(int(r)))
 FEISTEL_ROUNDS_EQ: Eq[FeistelRounds] = FEISTEL_ROUNDS_ORD.eq_witness
 FEISTEL_ROUNDS_HASH: HashableWitness[FeistelRounds] = contramap_hash(NON_BOOL_INT_HASH, lambda r: NonBoolInt(int(r)))
@@ -95,9 +87,9 @@ NON_ZERO_STEP_ORD: Ord[NonZeroStep] = contramap_ord(NON_BOOL_INT_ORD, lambda s: 
 NON_ZERO_STEP_EQ: Eq[NonZeroStep] = NON_ZERO_STEP_ORD.eq_witness
 NON_ZERO_STEP_HASH: HashableWitness[NonZeroStep] = contramap_hash(NON_BOOL_INT_HASH, lambda s: NonBoolInt(int(s)))
 
-UNIT_INTERVAL_RATIO_ORD: Ord[UnitIntervalRatio] = contramap_ord(_FLOAT_ORD, float)
+UNIT_INTERVAL_RATIO_ORD: Ord[UnitIntervalRatio] = contramap_ord(FLOAT_ORD, float)
 UNIT_INTERVAL_RATIO_EQ: Eq[UnitIntervalRatio] = UNIT_INTERVAL_RATIO_ORD.eq_witness
-UNIT_INTERVAL_RATIO_HASH: HashableWitness[UnitIntervalRatio] = contramap_hash(_FLOAT_HASH, float)
+UNIT_INTERVAL_RATIO_HASH: HashableWitness[UnitIntervalRatio] = contramap_hash(FLOAT_HASH, float)
 
 WORKER_ID_ORD: Ord[WorkerId] = contramap_ord(NON_BOOL_INT_ORD, lambda w: NonBoolInt(int(w)))
 WORKER_ID_EQ: Eq[WorkerId] = WORKER_ID_ORD.eq_witness
@@ -183,7 +175,7 @@ def parse_non_negative_field(
 
 
 def parse_seed_u32(value: int) -> Result[GrainDomainError, SeedU32]:
-    """Validate that ``value`` is a 32-bit unsigned non-boolean integer in ``[0, 2**32)``.
+    """Validate that ``value`` is a 32-bit unsigned non-boolean integer in ``[0, 2**32)`` via Tier-0 ``parse_seed_u32``.
 
     Args:
         value (int): Candidate integer seed value.
@@ -200,7 +192,8 @@ def parse_seed_u32(value: int) -> Result[GrainDomainError, SeedU32]:
                 is_type_error=True,
             )
         )
-    if value < 0 or value >= _MAX_U32_EXCLUSIVE:
+    parsed = parse_tier0_seed_u32(value)
+    if isinstance(parsed, Err):
         return Err(
             RefinedScalarFault(
                 field_name="seed",
@@ -208,7 +201,7 @@ def parse_seed_u32(value: int) -> Result[GrainDomainError, SeedU32]:
                 reason="seed must be a 32-bit unsigned integer in [0, 2**32)",
             )
         )
-    return Ok(SeedU32(NonNegativeInt(value)))
+    return Ok(parsed.value)
 
 
 def parse_feistel_rounds(rounds: int) -> Result[GrainDomainError, FeistelRounds]:
@@ -237,7 +230,7 @@ def parse_feistel_rounds(rounds: int) -> Result[GrainDomainError, FeistelRounds]
                 reason=f"rounds must be an even integer in [4, 1024], got {rounds}",
             )
         )
-    return Ok(FeistelRounds(PositiveInt(rounds)))
+    return Ok(FeistelRounds(PositiveInt(NonBoolInt(rounds))))
 
 
 def parse_non_zero_step(step: int) -> Result[GrainDomainError, NonZeroStep]:
@@ -266,14 +259,14 @@ def parse_non_zero_step(step: int) -> Result[GrainDomainError, NonZeroStep]:
                 reason="RangeDataSource step must not be zero",
             )
         )
-    return Ok(NonZeroStep(step))
+    return Ok(NonZeroStep(NonBoolInt(step)))
 
 
 def parse_unit_interval_ratio(
     field_name: str,
     ratio: float,
 ) -> Result[GrainDomainError, UnitIntervalRatio]:
-    """Validate that ``ratio`` is a finite floating-point number in ``[0.0, 1.0]``.
+    """Validate that ``ratio`` is a finite floating-point number in ``[0.0, 1.0]`` via Tier-0 ``parse_unit_interval_float``.
 
     Args:
         field_name (str): Option field name for error reporting.
@@ -291,16 +284,16 @@ def parse_unit_interval_ratio(
                 is_type_error=True,
             )
         )
-    as_float = float(ratio)
-    if not math.isfinite(as_float) or not (0.0 <= as_float <= 1.0):
+    parsed = parse_unit_interval_float(float(ratio))
+    if isinstance(parsed, Err):
         return Err(
             RefinedScalarFault(
                 field_name=field_name,
-                raw_value=as_float,
+                raw_value=float(ratio),
                 reason=f"{field_name} must be in [0.0, 1.0], got {ratio}",
             )
         )
-    return Ok(UnitIntervalRatio(as_float))
+    return Ok(UnitIntervalRatio(float(parsed.value)))
 
 
 def parse_worker_id(value: int) -> Result[GrainDomainError, WorkerId]:
@@ -391,11 +384,31 @@ __all__ = [
     "FEISTEL_ROUNDS_EQ",
     "FEISTEL_ROUNDS_HASH",
     "FEISTEL_ROUNDS_ORD",
+    "FLOAT_EQ",
+    "FLOAT_HASH",
+    "FLOAT_ORD",
     "FeistelRounds",
+    "NON_BOOL_INT_EQ",
+    "NON_BOOL_INT_HASH",
+    "NON_BOOL_INT_ORD",
+    "NON_NEGATIVE_FLOAT_EQ",
+    "NON_NEGATIVE_FLOAT_HASH",
+    "NON_NEGATIVE_FLOAT_ORD",
+    "NON_NEGATIVE_INT_EQ",
+    "NON_NEGATIVE_INT_HASH",
+    "NON_NEGATIVE_INT_ORD",
     "NON_ZERO_STEP_EQ",
     "NON_ZERO_STEP_HASH",
     "NON_ZERO_STEP_ORD",
+    "NonBoolInt",
+    "NonNegativeFloat",
+    "NonNegativeInt",
     "NonZeroStep",
+    "Ordering",
+    "POSITIVE_INT_EQ",
+    "POSITIVE_INT_HASH",
+    "POSITIVE_INT_ORD",
+    "PositiveInt",
     "RECORD_INDEX_EQ",
     "RECORD_INDEX_HASH",
     "RECORD_INDEX_ORD",
@@ -412,9 +425,13 @@ __all__ = [
     "SHM_SEGMENT_NAME_ORD",
     "SeedU32",
     "ShmSegmentName",
+    "UNIT_INTERVAL_FLOAT_EQ",
+    "UNIT_INTERVAL_FLOAT_HASH",
+    "UNIT_INTERVAL_FLOAT_ORD",
     "UNIT_INTERVAL_RATIO_EQ",
     "UNIT_INTERVAL_RATIO_HASH",
     "UNIT_INTERVAL_RATIO_ORD",
+    "UnitIntervalFloat",
     "UnitIntervalRatio",
     "WORKER_ID_EQ",
     "WORKER_ID_HASH",
@@ -424,12 +441,15 @@ __all__ = [
     "parse_epoch_count",
     "parse_feistel_rounds",
     "parse_non_negative_field",
+    "parse_non_negative_float",
     "parse_non_zero_step",
     "parse_positive_field",
     "parse_record_index",
     "parse_record_key",
     "parse_seed_u32",
     "parse_shm_segment_name",
+    "parse_tier0_seed_u32",
+    "parse_unit_interval_float",
     "parse_unit_interval_ratio",
     "parse_worker_id",
 ]

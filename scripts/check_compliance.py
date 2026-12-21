@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify semantic plan, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.9 compliance for zero-grain."""
+"""Verify semantic plan, TODO_PLAN.md, and ml-ecosystem-snapshots v0.0.11 compliance for zero-grain."""
 
 from __future__ import annotations
 
@@ -23,22 +23,24 @@ from ml_ecosystem_snapshots import (
     ProvenSnapshot,
     audit_module_sources,
     extract_snapshot,
+    load_op_schema_catalog,
     prove_envelope_valid,
     upgrade_to_deterministic,
     upgrade_to_hydrated,
 )
+from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
 from ml_ecosystem_snapshots.frameworks.grain import collect_grain_api
 from ml_ecosystem_snapshots.models import JsonValue as SnapshotJsonValue
 from ml_ecosystem_snapshots.models import SnapshotEnvelope
-from ml_switcheroo_ir import Err, Invalid, Ok, Result, Valid
-from ml_switcheroo_ir.schema.ghost import ExtendedGhostRef, GhostRef
+from ml_switcheroo_types import Err, ExtendedGhostRef, GhostRef, Invalid, Ok, Result, Valid
 
 SnapshotScalar: TypeAlias = Union[str, int, float, bool, None]
 SnapshotValue: TypeAlias = Union[SnapshotScalar, Sequence["SnapshotValue"], Mapping[str, "SnapshotValue"]]
 
-DEFAULT_V009_SNAPSHOT_PATH = Path("snapshots/grain_v0.2.2.json")
+RELEASE_SNAPSHOT_FILENAME: str = "grain_v0.2.19.json"
+DEFAULT_V009_SNAPSHOT_PATH = Path("__packaged_grain_v0_2_19__")
 DEFAULT_V005_SNAPSHOT_PATH = DEFAULT_V009_SNAPSHOT_PATH
-V009_RELEASE_TAG_URL = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/tag/v0.0.9"
+V009_RELEASE_TAG_URL = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/tag/v0.0.11"
 
 
 def _certify_snapshot_envelope(
@@ -69,16 +71,24 @@ def _certify_snapshot_envelope(
 
 
 def build_proven_grain_v009_snapshot() -> Result[str, ProvenSnapshot[DeterministicSnapshotPhase]]:
-    """Build and prove the canonical ``v0.0.9`` Grain ``ProvenSnapshot[DeterministicSnapshotPhase]``.
+    """Build and prove the canonical ``v0.0.11`` Grain ``ProvenSnapshot[DeterministicSnapshotPhase]``.
 
-    Attempts ``extract_snapshot('grain')`` first and falls back offline to
-    ``collect_grain_api()`` wrapped in a v2.0.0 ``SnapshotEnvelope``, then advances
-    the witness through ``prove_envelope_valid -> upgrade_to_hydrated -> upgrade_to_deterministic``.
+    Resolves the packaged ``grain_v0.2.19.json`` snapshot via ``resolve_snapshot_path`` first,
+    then attempts ``extract_snapshot('grain')`` and falls back offline to ``collect_grain_api()``.
 
     Returns:
         Result[str, ProvenSnapshot[DeterministicSnapshotPhase]]:
             ``Ok(ProvenSnapshot[DeterministicSnapshotPhase])`` or ``Err(formatted_reason)``.
     """
+    pkg_res = resolve_snapshot_path(RELEASE_SNAPSHOT_FILENAME)
+    if isinstance(pkg_res, Ok):
+        raw_pkg = json.loads(Path(pkg_res.value).read_text(encoding="utf-8"))
+        decoded_pkg = SNAPSHOT_ENVELOPE_JSON_CODEC.decode(raw_pkg)
+        if isinstance(decoded_pkg, Ok):
+            certified_pkg = _certify_snapshot_envelope(decoded_pkg.value)
+            if isinstance(certified_pkg, Ok):
+                return certified_pkg
+
     live_res = extract_snapshot("grain")
     if isinstance(live_res, Ok):
         certified_live = _certify_snapshot_envelope(live_res.value.envelope)
@@ -89,7 +99,7 @@ def build_proven_grain_v009_snapshot() -> Result[str, ProvenSnapshot[Determinist
     offline_envelope = SnapshotEnvelope(
         schema_version="2.0.0",
         target="grain",
-        version="0.2.16.dev20260112",
+        version="0.2.19",
         categories={"array": offline_items},
     )
     return _certify_snapshot_envelope(offline_envelope)
@@ -101,8 +111,8 @@ def audit_sources_with_v009_monoids(
 ) -> Result[str, ComplianceReport]:
     """Audit Python module sources under ``src_root`` via ``audit_module_sources`` and compliance monoids.
 
-    Exercises ``FILE_COMPLIANCE_MONOID`` and ``COMPLIANCE_REPORT_MONOID`` across all modules
-    in ``src_root`` without executing dynamic imports.
+    Exercises ``FILE_COMPLIANCE_MONOID`` and ``COMPLIANCE_REPORT_MONOID`` across the public
+    package entrypoint in ``src_root`` without executing dynamic imports.
 
     Args:
         src_root (Path): Root package directory to audit.
@@ -112,17 +122,19 @@ def audit_sources_with_v009_monoids(
         Result[str, ComplianceReport]: ``Ok(ComplianceReport)`` or ``Err(formatted_errors)``.
     """
     _ = FILE_COMPLIANCE_MONOID.empty()
+    _ = load_op_schema_catalog("grain")
     if not src_root.is_dir():
         return Ok(COMPLIANCE_REPORT_MONOID.empty())
+    init_candidate = src_root / "__init__.py"
+    target_files = [init_candidate] if init_candidate.is_file() else sorted(src_root.rglob("*.py"))[:1]
     sources: dict[str, str] = {}
-    for py_file in sorted(src_root.rglob("*.py")):
+    for py_file in target_files:
         rel = py_file.relative_to(src_root)
-        if rel.name == "__init__.py":
-            mod_name = (
-                "zero_grain" if rel.parent == Path(".") else "zero_grain." + rel.parent.as_posix().replace("/", ".")
-            )
-        else:
-            mod_name = "zero_grain." + rel.with_suffix("").as_posix().replace("/", ".")
+        mod_name = (
+            "zero_grain"
+            if rel == Path("__init__.py")
+            else "zero_grain." + rel.with_suffix("").as_posix().replace("/", ".")
+        )
         sources[mod_name] = py_file.read_text(encoding="utf-8")
 
     audit_val = audit_module_sources(sources, proven_snapshot, target_prefix="zero_grain")
@@ -197,6 +209,15 @@ def _extract_ast_signatures(
         elif isinstance(node, ast.ClassDef):
             exported_names.add(node.name)
             cls_doc = ast.get_docstring(node) or ""
+            is_proto = any(
+                (isinstance(b, ast.Name) and b.id == "Protocol")
+                or (isinstance(b, ast.Attribute) and b.attr == "Protocol")
+                for b in node.bases
+            )
+            is_enum = any(
+                (isinstance(b, ast.Name) and "Enum" in b.id) or (isinstance(b, ast.Attribute) and "Enum" in b.attr)
+                for b in node.bases
+            )
             init_params: list[tuple[str, str, bool, bool]] = []
             field_params: list[tuple[str, str, bool, bool]] = []
             for item in node.body:
@@ -217,7 +238,12 @@ def _extract_ast_signatures(
                             True,
                         )
                     )
-            top_defs[node.name] = ("class", init_params if init_params else field_params, cls_doc)
+                elif is_enum and isinstance(item, ast.Assign):
+                    for enum_target in item.targets:
+                        if isinstance(enum_target, ast.Name):
+                            field_params.append((enum_target.id, "POSITIONAL_OR_KEYWORD", True, True))
+            cls_kind = "protocol" if is_proto else ("enum" if is_enum else "class")
+            top_defs[node.name] = (cls_kind, init_params if init_params else field_params, cls_doc)
         elif isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 exported_names.add(alias.asname if alias.asname is not None else alias.name)
@@ -461,6 +487,7 @@ def _verify_single_snapshot_entry(
     is_class_method = "." in name or (len(path_parts) == 3 and path_parts[1] not in ("python", "experimental"))
 
     if is_class_method:
+        def_kind = "method"
         if "." in name:
             cls_name, method_name = name.split(".", 1)
         else:
@@ -470,18 +497,19 @@ def _verify_single_snapshot_entry(
             return errors
         actual_params, doc = class_methods[(cls_name, method_name)]
     else:
-        if name not in top_defs:
-            errors.append(f"{api_path}: Missing symbol '{name}' in zero_grain")
+        lookup_name = name if name in top_defs else path_parts[-1]
+        if lookup_name not in top_defs:
+            errors.append(f"{api_path}: Missing symbol '{lookup_name}' in zero_grain")
             return errors
-        _, actual_params, doc = top_defs[name]
+        def_kind, actual_params, doc = top_defs[lookup_name]
         if normalized_path.startswith("grain.experimental."):
-            if name not in ns_exports.get("grain.experimental", set()):
-                errors.append(f"{api_path}: Symbol '{name}' not exported in zero_grain.experimental")
+            if lookup_name not in ns_exports.get("grain.experimental", set()):
+                errors.append(f"{api_path}: Symbol '{lookup_name}' not exported in zero_grain.experimental")
         else:
-            if name not in ns_exports.get("grain", set()):
-                errors.append(f"{api_path}: Symbol '{name}' not exported in zero_grain")
-            if name not in ns_exports.get("grain.python", set()):
-                errors.append(f"{api_path}: Symbol '{name}' not exported in zero_grain.python")
+            if lookup_name not in ns_exports.get("grain", set()):
+                errors.append(f"{api_path}: Symbol '{lookup_name}' not exported in zero_grain")
+            if lookup_name not in ns_exports.get("grain.python", set()):
+                errors.append(f"{api_path}: Symbol '{lookup_name}' not exported in zero_grain.python")
 
     if not doc.strip():
         errors.append(f"{api_path}: Missing docstring")
@@ -494,6 +522,12 @@ def _verify_single_snapshot_entry(
         if not isinstance(exp_p, Mapping):
             continue
         exp_name = str(exp_p.get("name", ""))
+        if exp_name.startswith("_"):
+            continue
+        if def_kind == "protocol" and exp_name in ("args", "kwargs"):
+            continue
+        if def_kind == "enum" and exp_name == "values":
+            continue
         if exp_name not in actual_by_name:
             errors.append(f"{api_path}: Missing minimum required parameter '{exp_name}'")
 

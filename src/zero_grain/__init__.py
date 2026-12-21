@@ -17,12 +17,16 @@ from zero_grain.data_loader import (
     DataLoader,
     DataLoaderIterator,
     PyGrainDatasetIterator,
+    SyntheticBatchDataSource,
+    SyntheticBatchLoader,
     _EagerDataLoaderIterator,
     load,
+    synthetic_batch_loader,
 )
 from zero_grain.data_sources import (
     ArrayRecordDataSource,
     FileInstruction,
+    InMemoryArrayDataSource,
     InMemoryDataSource,
     RandomAccessDataSource,
     RangeDataSource,
@@ -90,9 +94,10 @@ from zero_grain.transforms import (
     TfRandomMap,
     TfRandomMapTransform,
     Transformation,
+    Transformations,
 )
 
-__version__: str = "0.2.16.dev20260112"
+__version__: str = "0.2.19"
 
 __all__ = [
     "ArrayRecordDataSource",
@@ -119,6 +124,7 @@ __all__ = [
     "FlatMap",
     "FlatMapOperation",
     "FlatMapTransform",
+    "InMemoryArrayDataSource",
     "InMemoryDataSource",
     "IndexSampler",
     "IterDataset",
@@ -155,9 +161,12 @@ __all__ = [
     "SharedMemoryArray",
     "SharedMemoryArrayMetadata",
     "SharedMemoryDataSource",
+    "SyntheticBatchDataSource",
+    "SyntheticBatchLoader",
     "TfRandomMap",
     "TfRandomMapTransform",
     "Transformation",
+    "Transformations",
     "__version__",
     "_EagerDataLoaderIterator",
     "_batch_elements",
@@ -178,6 +187,7 @@ __all__ = [
     "sharding",
     "shared_memory_array",
     "spec_like",
+    "synthetic_batch_loader",
     "transforms",
     "validate_restored_state",
 ]

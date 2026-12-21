@@ -9,10 +9,26 @@ from typing import Protocol, TypeAlias, TypedDict, TypeGuard, TypeVar, Union, ru
 
 from ml_switcheroo_compiler.contracts import CheckedIso
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
-from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
 from ml_switcheroo_compiler.core.tensor import TensorConfig as CompilerTensorConfig
-from ml_switcheroo_ir import Ok, Result
+from ml_switcheroo_types import (
+    DEVICE_STR_CODEC,
+    DTYPE_STR_CODEC,
+    TREE_DEF_EQ,
+    TREE_DEF_HASH,
+    TREE_DEF_PRETTY,
+    UTF8_BYTES_STR_CODEC,
+    Codec,
+    CodecError,
+    DType,
+    Err,
+    Ok,
+    Result,
+    TensorShape,
+    TreeDef,
+    ValidatedShape,
+    validate_concrete_shape,
+)
 from zero_jax._algebra.dialect import ZERO_JAX_TENSOR_ISO
 from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
 from zero_jax._types import ShapeDim as JaxShapeDim
@@ -20,6 +36,8 @@ from zero_jax.numpy import ndarray as JaxArray
 
 from zero_grain._errors import GrainDomainError, UnsupportedArrayConversionFault
 from zero_grain._exceptions import raise_grain_boundary
+
+CompilerDType = DType
 
 JAX_COMPILER_TENSOR_ISO: CheckedIso[JaxArray, CompilerTensor] = ZERO_JAX_TENSOR_ISO
 
@@ -939,8 +957,6 @@ def array_to_list_result(
     if isinstance(arr, ZeroArrayProtocol):
         zero_list: list[ScalarElement] = list(arr.to_list())
         return Ok(zero_list)
-    from ml_switcheroo_ir import Err
-
     return Err(UnsupportedArrayConversionFault(type_name=str(type(arr))))
 
 
@@ -1011,10 +1027,15 @@ __all__ = [
     "ArrayProtocol",
     "BytesExportArrayProtocol",
     "CheckpointStateDict",
+    "Codec",
+    "CodecError",
     "CompilerDevice",
     "CompilerDType",
     "CompilerTensor",
     "CompilerTensorConfig",
+    "DEVICE_STR_CODEC",
+    "DTYPE_STR_CODEC",
+    "DType",
     "DTypeProtocol",
     "DTypeSpec",
     "DataclassProtocol",
@@ -1043,10 +1064,17 @@ __all__ = [
     "SharedMemoryMetadataProtocol",
     "SliceProtocol",
     "T",
+    "TREE_DEF_EQ",
+    "TREE_DEF_HASH",
+    "TREE_DEF_PRETTY",
     "T_co",
     "T_in",
     "T_out",
+    "TensorShape",
     "ToListArrayProtocol",
+    "TreeDef",
+    "UTF8_BYTES_STR_CODEC",
+    "ValidatedShape",
     "WeightSpec",
     "ZeroArrayProtocol",
     "_ZERO_JAX_NUMPY_ADAPTER",
@@ -1054,10 +1082,12 @@ __all__ = [
     "_make_zero_nested_list",
     "array_to_list",
     "array_to_list_result",
+    "concrete_shape",
     "dtype_name",
     "get_numpy_module",
     "is_dataclass_instance",
     "is_mappable_dataclass_instance",
     "is_namedtuple_instance",
     "is_ndarray_instance",
+    "validate_concrete_shape",
 ]

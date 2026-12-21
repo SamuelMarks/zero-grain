@@ -1073,3 +1073,453 @@ def test_remaining_pure_and_boundary_branches(tmp_path: Path) -> None:
             return super().__iter__()
 
     assert_equal_output_after_checkpoint(_PlainIterLoader(data_source=InMemoryDataSource([1, 2])))
+
+
+def test_wave08_tier0_witnesses_and_v0_2_19_surface(tmp_path: Path) -> None:
+    """Verify Wave 08 Tier-0 ``ml_switcheroo_types`` witnesses and all Grain ``v0.2.19`` APIs and branches.
+
+    Args:
+        tmp_path (Path): Pytest temporary directory fixture.
+    """
+    import struct
+    from collections.abc import Iterator
+
+    from zero_grain import (
+        Batch,
+        DatasetOptions,
+        FlatMapTransform,
+        ReadOptions,
+        ShardOptions,
+        Transformations,
+    )
+    from zero_grain._identifiers import (
+        FLOAT_EQ,
+        FLOAT_HASH,
+        FLOAT_ORD,
+        NON_NEGATIVE_FLOAT_EQ,
+        NON_NEGATIVE_FLOAT_HASH,
+        NON_NEGATIVE_FLOAT_ORD,
+        NON_NEGATIVE_INT_EQ,
+        NON_NEGATIVE_INT_HASH,
+        NON_NEGATIVE_INT_ORD,
+        POSITIVE_INT_EQ,
+        POSITIVE_INT_HASH,
+        POSITIVE_INT_ORD,
+        SEED_U32_EQ,
+        SEED_U32_HASH,
+        SEED_U32_ORD,
+        UNIT_INTERVAL_FLOAT_EQ,
+        UNIT_INTERVAL_FLOAT_HASH,
+        UNIT_INTERVAL_FLOAT_ORD,
+        NonNegativeFloat,
+        NonNegativeInt,
+        PositiveInt,
+        SeedU32,
+        UnitIntervalFloat,
+        parse_non_negative_float,
+        parse_tier0_seed_u32,
+        parse_unit_interval_float,
+    )
+    from zero_grain._types import (
+        _ZERO_JAX_NUMPY_ADAPTER,
+        DEVICE_STR_CODEC,
+        DTYPE_STR_CODEC,
+        TREE_DEF_EQ,
+        TREE_DEF_HASH,
+        TREE_DEF_PRETTY,
+        UTF8_BYTES_STR_CODEC,
+        Codec,
+        CodecError,
+        DType,
+        ElementTree,
+        TensorShape,
+        TreeDef,
+        ValidatedShape,
+        validate_concrete_shape,
+    )
+    from zero_grain.experimental import (
+        BestFitPackIterDataset,
+        BOSHandling,
+        CacheIterDataset,
+        ConcatThenSplitIterDataset,
+        ElasticIterator,
+        ExecutionTrackingMode,
+        FirstFitPackIterDataset,
+        FlatMapIterDataset,
+        FlatMapMapDataset,
+        HFIterableDatasetProtocol,
+        HFIterDataset,
+        InterleaveIterDataset,
+        LimitIterDataset,
+        PackAndBatchOperation,
+        ParquetIterDataset,
+        PerformanceConfig,
+        RebatchIterDataset,
+        RepeatIterDataset,
+        RngPool,
+        ShapeDtypeStruct,
+        ShapeDtypeStructProtocol,
+        TFRecordIterDataset,
+        ThreadPrefetchDatasetIterator,
+        ThreadPrefetchIterDataset,
+        WindowShuffleIterDataset,
+        WindowShuffleMapDataset,
+        WithOptionsIterDataset,
+        ZipIterDataset,
+        ZipMapDataset,
+        device_put,
+        get_next_index,
+        multithread_prefetch,
+        pick_performance_config,
+        set_next_index,
+    )
+
+    # 1. Tier-0 ml_switcheroo_types witnesses re-exported from _identifiers.py and _types.py
+    assert FLOAT_EQ.eq(1.5, 1.5) is True
+    assert FLOAT_EQ.eq(float("nan"), float("nan")) is True
+    assert FLOAT_ORD.compare(1.25, 2.5) is Ordering.LT
+    assert FLOAT_ORD.compare(2.5, 1.25) is Ordering.GT
+    assert FLOAT_ORD.compare(1.5, 1.5) is Ordering.EQ
+    assert FLOAT_HASH.hash_value(0.0) == FLOAT_HASH.hash_value(-0.0)
+
+    p1 = parse_positive_field("p", 3)
+    p2 = parse_positive_field("p", 5)
+    assert isinstance(p1, Ok) and isinstance(p2, Ok)
+    pos_val: PositiveInt = p1.value
+    assert POSITIVE_INT_EQ.eq(pos_val, p1.value) is True
+    assert POSITIVE_INT_ORD.compare(pos_val, p2.value) is Ordering.LT
+    assert POSITIVE_INT_HASH.hash_value(pos_val) == POSITIVE_INT_HASH.hash_value(p1.value)
+
+    nn1 = parse_non_negative_field("n", 0)
+    nn2 = parse_non_negative_field("n", 4)
+    assert isinstance(nn1, Ok) and isinstance(nn2, Ok)
+    nn_val: NonNegativeInt = nn1.value
+    assert NON_NEGATIVE_INT_EQ.eq(nn_val, nn1.value) is True
+    assert NON_NEGATIVE_INT_ORD.compare(nn_val, nn2.value) is Ordering.LT
+    assert NON_NEGATIVE_INT_HASH.hash_value(nn_val) == NON_NEGATIVE_INT_HASH.hash_value(nn1.value)
+
+    s_tier0 = parse_tier0_seed_u32(123)
+    assert isinstance(s_tier0, Ok)
+    seed_val: SeedU32 = s_tier0.value
+    assert SEED_U32_EQ.eq(seed_val, s_tier0.value) is True
+    assert SEED_U32_ORD.compare(seed_val, s_tier0.value) is Ordering.EQ
+    assert SEED_U32_HASH.hash_value(seed_val) == SEED_U32_HASH.hash_value(s_tier0.value)
+
+    u_tier0 = parse_unit_interval_float(0.5)
+    assert isinstance(u_tier0, Ok)
+    u_val: UnitIntervalFloat = u_tier0.value
+    assert UNIT_INTERVAL_FLOAT_EQ.eq(u_val, u_tier0.value) is True
+    assert UNIT_INTERVAL_FLOAT_ORD.compare(u_val, u_tier0.value) is Ordering.EQ
+    assert UNIT_INTERVAL_FLOAT_HASH.hash_value(u_val) == UNIT_INTERVAL_FLOAT_HASH.hash_value(u_tier0.value)
+
+    nnf_tier0 = parse_non_negative_float(2.5)
+    assert isinstance(nnf_tier0, Ok)
+    nnf_val: NonNegativeFloat = nnf_tier0.value
+    assert NON_NEGATIVE_FLOAT_EQ.eq(nnf_val, nnf_tier0.value) is True
+    assert NON_NEGATIVE_FLOAT_ORD.compare(nnf_val, nnf_tier0.value) is Ordering.EQ
+    assert NON_NEGATIVE_FLOAT_HASH.hash_value(nnf_val) == NON_NEGATIVE_FLOAT_HASH.hash_value(nnf_tier0.value)
+
+    dt_dec = DTYPE_STR_CODEC.decode("float32")
+    assert isinstance(dt_dec, Ok) and dt_dec.value == DType("float32")
+    dev_dec = DEVICE_STR_CODEC.decode("cpu:0")
+    assert isinstance(dev_dec, Ok) and DEVICE_STR_CODEC.encode(dev_dec.value) == "cpu:0"
+    utf8_codec: Codec[bytes, str] = UTF8_BYTES_STR_CODEC
+    assert utf8_codec.decode(utf8_codec.encode("grain")) == Ok("grain")
+    assert CodecError(path=(), expected="str", actual_description="int", message="bad").message == "bad"
+    raw_shape = TensorShape((2, 4))
+    assert raw_shape.dims == (2, 4)
+    v_shape_res = validate_concrete_shape((2, 4))
+    assert isinstance(v_shape_res, Valid)
+    v_shape: ValidatedShape = v_shape_res.value
+    assert tuple(v_shape) == (2, 4)
+    td_leaf = TreeDef(node_type=type(None))
+    assert TREE_DEF_EQ.eq(td_leaf, td_leaf) is True
+    assert isinstance(TREE_DEF_HASH.hash_value(td_leaf), int)
+    assert len(TREE_DEF_PRETTY.render(td_leaf)) > 0
+
+    # 2. ExecutionTrackingMode, DatasetOptions.min_shm_size, Transformations, FlatMapTransform(max_fan_out=...)
+    opts = DatasetOptions(
+        filter_warn_threshold_ratio=0.8,
+        filter_raise_threshold_ratio=0.95,
+        execution_tracking_mode=ExecutionTrackingMode.STAGE_TIMING,
+        min_shm_size=2048,
+    )
+    assert opts.execution_tracking_mode is ExecutionTrackingMode.STAGE_TIMING and opts.min_shm_size == 2048
+    with pytest.raises(ValueError, match="min_shm_size"):
+        DatasetOptions(min_shm_size=-1)
+
+    t_seq = Transformations(Batch(2), named=Batch(4))
+    assert len(t_seq) == 2
+
+    class _BoundedFlatMap(FlatMapTransform[ElementTree, ElementTree]):
+        """Sample ``FlatMapTransform`` overriding ``max_fan_out`` via ``__init__``."""
+
+        def flat_map(self, element: ElementTree) -> list[ElementTree]:
+            """Expand ``element`` into a two-item list.
+
+            Args:
+                element (ElementTree): Input element.
+
+            Returns:
+                list[ElementTree]: Two-element expansion.
+            """
+            return [element, element]
+
+    fm_custom = _BoundedFlatMap(max_fan_out=3)
+    assert fm_custom.max_fan_out == 3
+    assert list(FlatMapIterDataset(MapDataset.range(2), fm_custom)) == [0, 0, 1, 1]
+    assert list(FlatMapMapDataset(MapDataset.range(2), fm_custom)) == [0, 0, 1, 1]
+    with pytest.raises(ValueError, match="max_fan_out"):
+        _BoundedFlatMap(max_fan_out=0)
+
+    # 3. ShapeDtypeStruct, HFIterDataset, PerformanceConfig, pick_performance_config, RngPool
+    sds = ShapeDtypeStruct(shape=(4, 8), dtype="float32")
+    sds_proto: ShapeDtypeStructProtocol = sds
+    assert isinstance(sds_proto, ShapeDtypeStructProtocol)
+    assert sds_proto.shape == (4, 8) and sds_proto.dtype == "float32"
+
+    class _StubHFStream:
+        """Streaming dataset satisfying ``HFIterableDatasetProtocol``."""
+
+        def __iter__(self) -> Iterator[ElementTree]:
+            """Yield two dictionary rows.
+
+            Returns:
+                Iterator[ElementTree]: Row iterator.
+            """
+            return iter([{"tok": 1}, {"tok": 2}])
+
+    hf_stub: HFIterableDatasetProtocol = _StubHFStream()
+    assert isinstance(hf_stub, HFIterableDatasetProtocol)
+    hf_iter_ds = HFIterDataset(hf_stub)
+    assert list(hf_iter_ds) == [{"tok": 1}, {"tok": 2}]
+
+    assert PerformanceConfig().read_options is None
+    perf_a: PerformanceConfig = pick_performance_config(
+        MapDataset.range(10),
+        ram_budget_mb=256,
+        max_workers=None,
+        max_buffer_size=None,
+        samples_to_check=2,
+    )
+    assert isinstance(perf_a, PerformanceConfig)
+    assert perf_a.multiprocessing_options is not None and perf_a.multiprocessing_options.num_workers == 0
+    perf_b = pick_performance_config(
+        MapDataset.range(2),
+        ram_budget_mb=512,
+        max_workers=2,
+        max_buffer_size=4,
+        samples_to_check=5,
+    )
+    assert perf_b.multiprocessing_options is not None and perf_b.multiprocessing_options.num_workers == 2
+    assert perf_b.read_options is not None and perf_b.read_options.prefetch_buffer_size == 4
+
+    pool = RngPool(seed=99)
+    assert pool.seed == 99 and pool.acquire(0).integers(0, 1000) == pool.acquire(0).integers(0, 1000)
+
+    # 4. InterleaveIterDataset(make_iter_buffer_size=...), FirstFitPackIterDataset, BestFitPackIterDataset
+    il_ds = InterleaveIterDataset(
+        [MapDataset.range(2), MapDataset.range(10, 12)],
+        cycle_length=2,
+        num_make_iter_threads=1,
+        make_iter_buffer_size=2,
+        iter_buffer_size=1,
+    )
+    assert list(il_ds) == [0, 10, 1, 11]
+
+    ff_ds = FirstFitPackIterDataset(
+        MapDataset.source([[1, 2], [3], [4, 5, 6]]),
+        length_struct=3,
+        num_packing_bins=2,
+        seed=11,
+        shuffle_bins=False,
+        shuffle_bins_group_by_feature="grp",
+        meta_features=("meta",),
+        pack_alignment_struct=1,
+        padding_struct=0,
+    )
+    assert list(ff_ds) == [[1, 2, 3], [4, 5, 6]]
+
+    bf_scalar = BestFitPackIterDataset(
+        MapDataset.source([[5, 5], [6, 6, 6], [7], [8]]),
+        length_struct=4,
+        num_packing_bins=2,
+        seed=5,
+        shuffle_bins=False,
+        padding_struct=0,
+    )
+    assert list(bf_scalar) == [[5, 5, 8, 0], [6, 6, 6, 7]]
+
+    bf_dict = BestFitPackIterDataset(
+        MapDataset.source([{"a": [1, 2]}, {"a": [3]}, {"a": [4, 5]}]),
+        length_struct={"a": 3},
+        num_packing_bins=2,
+        seed=3,
+        shuffle_bins=True,
+        padding_struct={"a": 0},
+    )
+    assert len(list(bf_dict)) == 2
+
+    # 5. ConcatThenSplitIterDataset (int & dict length_struct, BOSHandling modes)
+    cts_int_plain = ConcatThenSplitIterDataset(
+        MapDataset.source([[10, 11], 12, [13, 14, 15]]),
+        length_struct=3,
+        bos_handling=BOSHandling.DO_NOTHING,
+    )
+    assert list(cts_int_plain) == [[10, 11, 12], [13, 14, 15]]
+
+    cts_int_bos = ConcatThenSplitIterDataset(
+        MapDataset.source([[10, 11], [12, 13]]),
+        length_struct=2,
+        bos_handling=BOSHandling.REPLACE_FIRST_TOKEN_WITH_BOS,
+        bos_token_id=99,
+    )
+    assert list(cts_int_bos) == [[99, 11], [99, 13]]
+
+    cts_dict_bos = ConcatThenSplitIterDataset(
+        MapDataset.source(["skip_non_mapping", {"x": [1, 2, 3], "y": 10}, {"x": 4, "y": [20, 30, 40]}]),
+        length_struct={"x": 2, "y": 2},
+        bos_handling=BOSHandling.REPLACE_FIRST_TOKEN_WITH_BOS,
+        bos_features=("x",),
+        bos_token_id=77,
+    )
+    assert list(cts_dict_bos) == [{"x": [77, 2], "y": [10, 20]}, {"x": [77, 4], "y": [30, 40]}]
+
+    cts_dict_plain = ConcatThenSplitIterDataset(
+        MapDataset.source([{"x": [1, 2]}]),
+        length_struct={"x": 2},
+        bos_handling=BOSHandling.DO_NOTHING,
+    )
+    assert list(cts_dict_plain) == [{"x": [1, 2]}]
+
+    # 6. CacheIterDataset, LimitIterDataset, RepeatIterDataset, RebatchIterDataset, PackAndBatchOperation
+    cache_ds = CacheIterDataset(MapDataset.range(3))
+    assert list(cache_ds) == [0, 1, 2]
+    assert list(cache_ds._iter_cached()) == [0, 1, 2]
+
+    assert list(LimitIterDataset(MapDataset.range(5), count=0)) == []
+    assert list(LimitIterDataset(MapDataset.range(5), count=2)) == [0, 1]
+    assert list(LimitIterDataset(MapDataset.range(2), count=5)) == [0, 1]
+
+    assert list(RepeatIterDataset(MapDataset.range(2))) == [0, 1]
+    assert list(RepeatIterDataset(MapDataset.range(2), num_epochs=2)) == [0, 1, 0, 1]
+
+    arr_1d = _ZERO_JAX_NUMPY_ADAPTER.array([1, 2])
+    arr_0d = _ZERO_JAX_NUMPY_ADAPTER.array(3)
+    rebatch_parent = MapDataset.source([arr_1d, arr_0d, [4, 5], 6, 7])
+    assert list(RebatchIterDataset(rebatch_parent, batch_size=3, drop_remainder=False)) == [
+        [1, 2, 3],
+        [4, 5, 6],
+        [7],
+    ]
+    assert list(RebatchIterDataset(rebatch_parent, batch_size=3, drop_remainder=True)) == [
+        [1, 2, 3],
+        [4, 5, 6],
+    ]
+
+    pab_op = PackAndBatchOperation(length_struct=3, batch_size=2, max_sequences_per_bin=2)
+    pab_out_1 = list(
+        pab_op(
+            [
+                None,
+                Record(metadata=None, data=[1, 2]),
+                Record(metadata=None, data=[3]),
+                Record(metadata=None, data=[4, 5, 6]),
+            ]
+        )
+    )
+    assert len(pab_out_1) == 1 and pab_out_1[0].data == [[1, 2, 3], [4, 5, 6]]
+    pab_plain = PackAndBatchOperation(length_struct=2, batch_size=1)
+    pab_out_2 = list(pab_plain([Record(metadata=RecordMetadata(index=0, record_key=0), data=[9, 8])]))
+    assert len(pab_out_2) == 1 and pab_out_2[0].metadata is not None and pab_out_2[0].metadata.index == 0
+
+    # 7. ParquetIterDataset & TFRecordIterDataset
+    with pytest.raises(ValueError, match="Parquet file does not exist"):
+        ParquetIterDataset(tmp_path / "missing.parquet")
+    pq_file = tmp_path / "rows.parquet"
+    pq_file.write_text('\n{"id": 1}\n   \n{"id": 2}\n', encoding="utf-8")
+    assert list(ParquetIterDataset(pq_file)) == [{"id": 1}, {"id": 2}]
+
+    with pytest.raises(ValueError, match="TFRecord file does not exist"):
+        TFRecordIterDataset(tmp_path / "missing.tfrecord")
+    tfr_file = tmp_path / "data.tfrecord"
+    rec1 = b"alpha"
+    rec2 = b"beta"
+    tfr_bytes = (
+        struct.pack("<QI", len(rec1), 0)
+        + rec1
+        + struct.pack("<I", 0)
+        + struct.pack("<QI", len(rec2), 0)
+        + rec2
+        + struct.pack("<I", 0)
+    )
+    tfr_file.write_bytes(tfr_bytes)
+    assert list(TFRecordIterDataset(tfr_file)) == [b"alpha", b"beta"]
+
+    trunc_tfr = tmp_path / "trunc.tfrecord"
+    trunc_tfr.write_bytes(struct.pack("<QI", 64, 0) + b"short")
+    with pytest.raises(ValueError, match="Truncated TFRecord"):
+        list(TFRecordIterDataset(trunc_tfr))
+
+    # 8. Prefetch, WindowShuffle, WithOptions, Zip, ElasticIterator, device_put, get_next_index, set_next_index
+    mp_ds = multithread_prefetch(MapDataset.range(3), num_threads=1, buffer_size=2, sequential_slice=True)
+    tp_iter_ds = ThreadPrefetchIterDataset(mp_ds, prefetch_buffer_size=2)
+    tp_it = ThreadPrefetchDatasetIterator(tp_iter_ds, prefetch_buffer_size=2)
+    assert list(tp_it) == [0, 1, 2]
+
+    ws_map = WindowShuffleMapDataset(MapDataset.range(5), window_size=2, seed=7)
+    assert sorted(int(v) for v in ws_map if isinstance(v, int)) == [0, 1, 2, 3, 4]
+    ws_iter_rev = WindowShuffleIterDataset(MapDataset.range(5), window_size=2, seed=7, reverse=True)
+    assert sorted(int(v) for v in ws_iter_rev if isinstance(v, int)) == [0, 1, 2, 3, 4]
+    ws_iter_fwd = WindowShuffleIterDataset(MapDataset.range(4), window_size=2, seed=7, reverse=False)
+    assert sorted(int(v) for v in ws_iter_fwd if isinstance(v, int)) == [0, 1, 2, 3]
+
+    with_opts_ds = WithOptionsIterDataset(MapDataset.range(3), opts)
+    assert list(with_opts_ds) == [0, 1, 2] and with_opts_ds.options is opts
+
+    assert list(ZipMapDataset([])) == []
+    assert list(ZipMapDataset([MapDataset.range(3), MapDataset.range(10, 12)])) == [(0, 10), (1, 11)]
+    assert list(ZipIterDataset([])) == []
+    assert list(ZipIterDataset([MapDataset.range(2), MapDataset.range(10, 12)], strict=True)) == [(0, 10), (1, 11)]
+    assert list(ZipIterDataset([MapDataset.range(2), MapDataset.range(10, 14)], strict=False)) == [(0, 10), (1, 11)]
+    with pytest.raises(ValueError, match="expected"):
+        list(ZipIterDataset([MapDataset.range(2), MapDataset.range(10, 14)], strict=True))
+
+    with pytest.raises(ValueError, match="expected"):
+        ElasticIterator(MapDataset.range(6), global_batch_size=3, shard_options=ShardOptions(0, 2))
+    el_s0 = ElasticIterator(
+        MapDataset.range(5),
+        global_batch_size=4,
+        shard_options=ShardOptions(shard_index=0, shard_count=2, drop_remainder=True),
+        read_options=ReadOptions(num_threads=1, prefetch_buffer_size=2),
+    )
+    assert list(el_s0) == [[0, 1]]
+    el_s1 = ElasticIterator(
+        MapDataset.range(5),
+        global_batch_size=4,
+        shard_options=ShardOptions(shard_index=1, shard_count=2, drop_remainder=False),
+    )
+    assert list(el_s1) == [[2, 3]]
+
+    dev_ds = device_put(
+        MapDataset.source([{"n": 5, "tag": "cpu"}]),
+        device="cpu",
+        cpu_buffer_size=2,
+        device_buffer_size=2,
+    )
+    dev_items = list(dev_ds)
+    assert len(dev_items) == 1 and isinstance(dev_items[0], dict) and dev_items[0]["tag"] == "cpu"
+    assert isinstance(dev_items[0]["n"], JaxArray)
+
+    ds_seek_it = iter(MapDataset.range(4).to_iter_dataset())
+    assert get_next_index(ds_seek_it) == 0
+    assert next(ds_seek_it) == 0 and get_next_index(ds_seek_it) == 1
+    set_next_index(ds_seek_it, 3)
+    assert get_next_index(ds_seek_it) == 3 and next(ds_seek_it) == 3
+    set_next_index(ds_seek_it, 0)
+    assert get_next_index(ds_seek_it) == 0 and next(ds_seek_it) == 0
+
+    dl_seek = DataLoader(data_source=InMemoryDataSource([10, 20, 30]), sampler=SequentialSampler(num_records=3))
+    dl_seek_it = iter(dl_seek)
+    set_next_index(dl_seek_it, 2)
+    assert get_next_index(dl_seek_it) == 2 and next(dl_seek_it) == 30

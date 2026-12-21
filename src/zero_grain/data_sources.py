@@ -5,9 +5,9 @@ from __future__ import annotations
 import dataclasses
 import os
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Generic, overload
+from typing import Generic, TypeAlias, overload
 
 from ml_switcheroo_ir import Err, Ok, Result
 
@@ -18,7 +18,9 @@ from zero_grain._errors import (
 )
 from zero_grain._exceptions import raise_grain_boundary
 from zero_grain._identifiers import parse_non_zero_step
-from zero_grain._types import ElementTree, SliceProtocol, T_co
+from zero_grain._types import CompilerTensor, ElementTree, JaxArray, SliceProtocol, T_co
+
+ArrayRecordColumn: TypeAlias = JaxArray | CompilerTensor
 
 _DEFAULT_SHARD_EXAMPLES = 5
 _DIGITS_SHARD_RECORDS: dict[str, tuple[str, ...]] = {
@@ -330,6 +332,233 @@ class SharedMemoryDataSource(RandomAccessDataSource[T_co]):
 InMemoryDataSource = SharedMemoryDataSource
 
 
+def validate_in_memory_array_records_pure(
+    records: ArrayRecordColumn | Mapping[str, ArrayRecordColumn],
+) -> Result[GrainDomainError, int]:
+    """Validate pre-allocated ``(N, ...)`` array or column-aligned mapping records purely.
+
+    Args:
+        records (ArrayRecordColumn | Mapping[str, ArrayRecordColumn]):
+            Pre-allocated ``JaxArray``, ``CompilerTensor``, or mapping of column arrays.
+
+    Returns:
+        Result[GrainDomainError, int]: ``Ok(num_records)`` or ``Err(DataSourceConfigurationFault)``.
+    """
+    if isinstance(records, (JaxArray, CompilerTensor)):
+        if len(records.shape) < 1 or not isinstance(records.shape[0], int) or isinstance(records.shape[0], bool):
+            return Err(
+                DataSourceConfigurationFault(
+                    source_name="InMemoryArrayDataSource",
+                    detail="Array records must have concrete leading record dimension (ndim >= 1).",
+                )
+            )
+        return Ok(int(records.shape[0]))
+    if len(records) == 0:
+        return Err(
+            DataSourceConfigurationFault(
+                source_name="InMemoryArrayDataSource",
+                detail="Mapping records must contain at least one column.",
+            )
+        )
+    expected_len: int | None = None
+    for col_name, col_arr in records.items():
+        if len(col_arr.shape) < 1 or not isinstance(col_arr.shape[0], int) or isinstance(col_arr.shape[0], bool):
+            return Err(
+                DataSourceConfigurationFault(
+                    source_name="InMemoryArrayDataSource",
+                    detail=f"Column {col_name!r} must have concrete leading record dimension (ndim >= 1).",
+                )
+            )
+        col_len = int(col_arr.shape[0])
+        if expected_len is None:
+            expected_len = col_len
+        elif col_len != expected_len:
+            return Err(
+                DataSourceConfigurationFault(
+                    source_name="InMemoryArrayDataSource",
+                    detail=(
+                        f"Column {col_name!r} leading dimension {col_len} does not match expected length {expected_len}."
+                    ),
+                )
+            )
+    return Ok(expected_len if expected_len is not None else 0)
+
+
+@overload
+def _project_array_record(
+    record: ElementTree,
+    source: InMemoryArrayDataSource[T_co],
+) -> T_co:
+    """Project a sliced array or column dictionary onto ``source``'s static record type ``T_co``.
+
+    Args:
+        record (ElementTree): Sliced single-record payload.
+        source (InMemoryArrayDataSource[T_co]): Parent ``InMemoryArrayDataSource`` witness.
+
+    Returns:
+        T_co: Statically typed record.
+    """
+
+
+@overload
+def _project_array_record(
+    record: ElementTree,
+    source: None,
+) -> ElementTree:
+    """Identity overload when ``source`` witness is ``None``.
+
+    Args:
+        record (ElementTree): Sliced single-record payload.
+        source (None): Empty witness sentinel.
+
+    Returns:
+        ElementTree: Unmodified sliced record.
+    """
+
+
+def _project_array_record(
+    record: ElementTree,
+    source: InMemoryArrayDataSource[ElementTree] | None,
+) -> ElementTree:
+    """Return ``record`` using ``source`` as its static ``InMemoryArrayDataSource[T_co]`` witness.
+
+    Args:
+        record (ElementTree): Sliced single-record payload.
+        source (InMemoryArrayDataSource[ElementTree] | None): Parent ``InMemoryArrayDataSource`` or ``None``.
+
+    Returns:
+        ElementTree: Sliced single-record payload.
+    """
+    _ = source
+    return record
+
+
+class InMemoryArrayDataSource(RandomAccessDataSource[T_co]):
+    """Zero-copy random-access data source slicing pre-allocated ``(N, ...)`` tensor or column-dict records in O(1)."""
+
+    @overload
+    def __init__(
+        self: InMemoryArrayDataSource[JaxArray],
+        records: JaxArray,
+    ) -> None:
+        """Initialize ``InMemoryArrayDataSource`` over a single ``(N, ...)`` ``JaxArray``.
+
+        Args:
+            records (JaxArray): Pre-allocated ``(N, ...)`` ``zero_jax.numpy.ndarray``.
+        """
+
+    @overload
+    def __init__(
+        self: InMemoryArrayDataSource[CompilerTensor],
+        records: CompilerTensor,
+    ) -> None:
+        """Initialize ``InMemoryArrayDataSource`` over a single ``(N, ...)`` ``CompilerTensor``.
+
+        Args:
+            records (CompilerTensor): Pre-allocated ``(N, ...)`` compiler tensor.
+        """
+
+    @overload
+    def __init__(
+        self: InMemoryArrayDataSource[dict[str, JaxArray]],
+        records: Mapping[str, JaxArray],
+    ) -> None:
+        """Initialize ``InMemoryArrayDataSource`` over column-aligned ``JaxArray`` mappings.
+
+        Args:
+            records (Mapping[str, JaxArray]): Column-aligned mapping of ``(N, ...)`` ``JaxArray``s.
+        """
+
+    @overload
+    def __init__(
+        self: InMemoryArrayDataSource[dict[str, CompilerTensor]],
+        records: Mapping[str, CompilerTensor],
+    ) -> None:
+        """Initialize ``InMemoryArrayDataSource`` over column-aligned ``CompilerTensor`` mappings.
+
+        Args:
+            records (Mapping[str, CompilerTensor]): Column-aligned mapping of ``(N, ...)`` ``CompilerTensor``s.
+        """
+
+    @overload
+    def __init__(
+        self: InMemoryArrayDataSource[dict[str, ArrayRecordColumn]],
+        records: Mapping[str, ArrayRecordColumn],
+    ) -> None:
+        """Initialize ``InMemoryArrayDataSource`` over mixed column-aligned array mappings.
+
+        Args:
+            records (Mapping[str, ArrayRecordColumn]): Column-aligned mapping of ``(N, ...)`` arrays.
+        """
+
+    def __init__(
+        self,
+        records: ArrayRecordColumn | Mapping[str, ArrayRecordColumn],
+    ) -> None:
+        """Initialize ``InMemoryArrayDataSource`` and validate equal leading dimension ``N``.
+
+        Args:
+            records (ArrayRecordColumn | Mapping[str, ArrayRecordColumn]):
+                Pre-allocated ``(N, ...)`` ``JaxArray``, ``CompilerTensor``, or column-aligned mapping.
+        """
+        super().__init__()
+        self._num_records: int = raise_grain_boundary(validate_in_memory_array_records_pure(records))
+        if isinstance(records, (JaxArray, CompilerTensor)):
+            self._single_array: ArrayRecordColumn | None = records
+            self._columns: dict[str, ArrayRecordColumn] | None = None
+        else:
+            self._single_array = None
+            self._columns = {str(k): v for k, v in records.items()}
+
+    def __len__(self) -> int:
+        """Return the leading axis record count ``N``.
+
+        Returns:
+            int: Number of records ``N``.
+        """
+        return self._num_records
+
+    def __getitem__(self, record_key: int) -> T_co:
+        """Slice record ``record_key`` along axis ``0`` in O(1) without Python list extraction.
+
+        Args:
+            record_key (int): Integer record index (supports negative indexing).
+
+        Returns:
+            T_co: Sliced single record (array or ``dict[str, array]``).
+        """
+        resolved = record_key + self._num_records if record_key < 0 else record_key
+        if resolved < 0 or resolved >= self._num_records:
+            return raise_grain_boundary(
+                Err(
+                    IndexOutOfBoundsFault(
+                        container_name="InMemoryArrayDataSource",
+                        index=record_key,
+                        length=self._num_records,
+                        message=(
+                            f"InMemoryArrayDataSource index {record_key} out of range for length {self._num_records}"
+                        ),
+                    )
+                )
+            )
+        if self._single_array is not None:
+            return _project_array_record(self._single_array[resolved], self)
+        cols = self._columns if self._columns is not None else {}
+        sliced_dict: dict[str, ElementTree] = {col_name: col_arr[resolved] for col_name, col_arr in cols.items()}
+        return _project_array_record(sliced_dict, self)
+
+    def __repr__(self) -> str:
+        """Return deterministic representation for iterator checkpoint metadata.
+
+        Returns:
+            str: Formatted ``InMemoryArrayDataSource`` summary string.
+        """
+        if self._columns is not None:
+            keys_str = ",".join(sorted(self._columns.keys()))
+            return f"InMemoryArrayDataSource(columns=[{keys_str}], len={self._num_records})"
+        return f"InMemoryArrayDataSource(len={self._num_records})"
+
+
 class ArrayRecordDataSource(RandomAccessDataSource[bytes]):
     """Random-access data source for reading records from ArrayRecord files.
 
@@ -454,12 +683,15 @@ class ArrayRecordDataSource(RandomAccessDataSource[bytes]):
 
 
 __all__ = [
+    "ArrayRecordColumn",
     "ArrayRecordDataSource",
     "FileInstruction",
+    "InMemoryArrayDataSource",
     "InMemoryDataSource",
     "RandomAccessDataSource",
     "RangeDataSource",
     "SharedMemoryDataSource",
     "ensure_testdata",
     "validate_array_record_paths_pure",
+    "validate_in_memory_array_records_pure",
 ]
