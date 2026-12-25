@@ -30,12 +30,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        grep -vhE '^(#|-r|ml-ecosystem-snapshots|zero-|$)' requirements-test.txt requirements-dev.txt | pip install -r /dev/stdin
-        pip install --ignore-requires-python --no-deps \
-          "griffelib @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffelib" \
-          "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
-          "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
-        grep -hE '^(ml-ecosystem-snapshots|zero-)' requirements.txt requirements-test.txt | pip install --no-deps -r /dev/stdin
+        pip install -r requirements-dev.txt
         pip install --no-build-isolation --no-deps -e .
 
     - name: Lint with Ruff

@@ -1143,7 +1143,8 @@ def test_scripts_execution(tmp_path: Path) -> None:
     ci_text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "--strict-v009" in ci_text and "check_function_coverage.py" in ci_text
     assert "pip install -r requirements.txt" not in ci_text
-    assert "requirements-test.txt requirements-dev.txt" in ci_text
+    assert "pip install -r requirements-dev.txt" in ci_text
+    assert "griffelib" not in ci_text and "griffecli" not in ci_text
     assert "SamuelMarks/zero-" not in ci_text and "../zero-" not in ci_text
     assert "--verify-runtime-closure" in ci_text
     assert "refs/tags/v" in ci_text and "softprops/action-gh-release@v3" in ci_text
@@ -1151,6 +1152,8 @@ def test_scripts_execution(tmp_path: Path) -> None:
     dev_env_text = Path("setup_dev_env.sh").read_text(encoding="utf-8")
     assert "--exec" in dev_env_text and "requirements-dev.txt" in dev_env_text
     assert "../zero-" not in dev_env_text
+    assert "griffelib" not in dev_env_text and "griffecli" not in dev_env_text
+    assert dev_env_text.count('-r "$REPO_ROOT/requirements-dev.txt"') == 1
     pre_commit_text = Path(".pre-commit-config.yaml").read_text(encoding="utf-8")
     assert "./setup_dev_env.sh --exec" in pre_commit_text
     reqs_runtime_text = Path("requirements.txt").read_text(encoding="utf-8")
@@ -1160,12 +1163,13 @@ def test_scripts_execution(tmp_path: Path) -> None:
         "https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl",
         "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl",
         "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl",
-        "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl",
+        "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.2/zero_jax-0.12.2-py3-none-any.whl",
         "https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl",
         "https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.13/zero_orbax-0.12.13-py3-none-any.whl",
     ):
         assert expected_whl in reqs_runtime_text
     reqs_test_text = Path("requirements-test.txt").read_text(encoding="utf-8")
+    assert "-r requirements.txt" in reqs_test_text
     assert "zero-flax @" not in reqs_test_text and "cdd-0.0.99rc46-py3-none-any.whl" in reqs_test_text
     assert "git+https://github.com/SamuelMarks/zero-" not in reqs_test_text
     assert (
@@ -1174,6 +1178,12 @@ def test_scripts_execution(tmp_path: Path) -> None:
     )
     reqs_dev_text = Path("requirements-dev.txt").read_text(encoding="utf-8")
     assert "-r requirements-test.txt" in reqs_dev_text and "hatch-requirements-txt" in reqs_dev_text
+    runtime_mods = set(check_deps.parse_requirements_modules(Path("requirements.txt")).keys())
+    test_mods = set(check_deps.parse_requirements_modules(Path("requirements-test.txt")).keys())
+    dev_mods = set(check_deps.parse_requirements_modules(Path("requirements-dev.txt")).keys())
+    assert runtime_mods.isdisjoint(test_mods)
+    assert runtime_mods.isdisjoint(dev_mods)
+    assert test_mods.isdisjoint(dev_mods)
 
 
 def test_lint_typing_entrypoint() -> None:
